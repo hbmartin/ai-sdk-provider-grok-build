@@ -45,5 +45,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Documentation validation
+        run: npm run validate:docs
+
+      - name: Package and import smoke test
+        run: npm run validate:package
+
       - name: Package validation
         run: npx publint

@@ -822,6 +822,35 @@ describe("AcpClient agent requests", () => {
     await client.dispose();
   });
 
+  it("selects an allow option when alwaysApprove is explicitly enabled", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    const client = new AcpClient({
+      authMethod: false,
+      alwaysApprove: true,
+      spawn: () => child,
+    });
+    await client.initialize();
+    child.send({
+      jsonrpc: "2.0",
+      id: "permission-always",
+      method: "session/request_permission",
+      params: {
+        sessionId: "session-1",
+        toolCall: { sessionUpdate: "tool_call_update", toolCallId: "call-1" },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+        ],
+      },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(child.requests).toContainEqual({
+      jsonrpc: "2.0",
+      id: "permission-always",
+      result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    await client.dispose();
+  });
+
   it("returns a clear permission error in default mode", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"));
     const client = new AcpClient({ authMethod: false, spawn: () => child });
@@ -901,5 +930,79 @@ describe("AcpClient agent requests", () => {
     await expect(client.initialize()).rejects.toThrow(
       "ensure 'grok' is on PATH",
     );
+  });
+});
+
+describe("AcpClient prompt concurrency", () => {
+  it("serializes prompts for one session", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const session = await client.newSession({
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    const first = client.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    const second = client.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "second" }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    let prompts = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    expect(prompts).toHaveLength(1);
+    child.send({
+      jsonrpc: "2.0",
+      id: prompts[0]?.id,
+      result: { stopReason: "end_turn" },
+    });
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+    prompts = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    expect(prompts).toHaveLength(2);
+    child.send({
+      jsonrpc: "2.0",
+      id: prompts[1]?.id,
+      result: { stopReason: "end_turn" },
+    });
+    await second;
+    await client.dispose();
+  });
+
+  it("allows prompts on different sessions concurrently", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    const first = client.prompt({
+      sessionId: "session-a",
+      prompt: [{ type: "text", text: "first" }],
+    });
+    const second = client.prompt({
+      sessionId: "session-b",
+      prompt: [{ type: "text", text: "second" }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const prompts = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) {
+      child.send({
+        jsonrpc: "2.0",
+        id: prompt.id,
+        result: { stopReason: "end_turn" },
+      });
+    }
+    await Promise.all([first, second]);
+    await client.dispose();
   });
 });

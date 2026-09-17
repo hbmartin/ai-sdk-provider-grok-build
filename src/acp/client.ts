@@ -31,6 +31,8 @@ import type {
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionResult,
+  AcpSetConfigOptionParams,
+  AcpSetConfigOptionResult,
   AcpSessionUpdateParams,
   AcpStopReason,
   AcpWriteTextFileParams,
@@ -49,7 +51,13 @@ const CANCEL_GRACE_MS = 250;
 const TERMINATE_GRACE_MS = 500;
 const KILL_GRACE_MS = 250;
 
-export type PermissionMode = "default" | "bypassPermissions";
+export type PermissionMode =
+  | "default"
+  | "acceptEdits"
+  | "auto"
+  | "dontAsk"
+  | "bypassPermissions"
+  | "plan";
 
 export interface AcpChildProcess {
   stdin: Writable;
@@ -100,8 +108,12 @@ export interface AcpClientOptions {
   cwd?: string;
   requestTimeoutMs?: number;
   stderrLimit?: number;
+  cancelGraceMs?: number;
+  terminateGraceMs?: number;
+  killGraceMs?: number;
   authMethod?: string | false;
   permissionMode?: PermissionMode;
+  alwaysApprove?: boolean;
   onPermissionRequest?: PermissionHandler;
   fileSystem?: AcpFileSystemSettings;
   onUpdate?: (update: AcpSessionUpdateParams) => void | Promise<void>;
@@ -213,12 +225,18 @@ export class AcpClient {
   private readonly cwd?: string;
   private readonly requestTimeoutMs: number;
   private readonly stderrLimit: number;
+  private readonly cancelGraceMs: number;
+  private readonly terminateGraceMs: number;
+  private readonly killGraceMs: number;
   private readonly authMethod: string | false;
   private readonly permissionMode: PermissionMode;
   private readonly onPermissionRequest?: PermissionHandler;
+  private readonly alwaysApprove: boolean;
   private readonly fileSystem: AcpFileSystemSettings;
   private readonly onUpdate?: AcpClientOptions["onUpdate"];
-  private readonly onExtension?: AcpClientOptions["onExtension"];
+  private readonly extensionHandlers = new Set<
+    NonNullable<AcpClientOptions["onExtension"]>
+  >();
   private readonly spawnProcess: AcpSpawnFactory;
 
   private child?: AcpChildProcess;
@@ -234,6 +252,7 @@ export class AcpClient {
     Set<(update: AcpSessionUpdateParams) => void | Promise<void>>
   >();
   private readonly activeSessions = new Set<string>();
+  private readonly sessionQueues = new Map<string, Promise<void>>();
   private readonly pendingPermissions = new Map<JsonRpcId, PendingPermission>();
   private writeQueue: Promise<void> = Promise.resolve();
   private readQueue: Promise<void> = Promise.resolve();
@@ -257,13 +276,20 @@ export class AcpClient {
     this.requestTimeoutMs =
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.stderrLimit = Math.max(0, options.stderrLimit ?? DEFAULT_STDERR_LIMIT);
+    this.cancelGraceMs = Math.max(0, options.cancelGraceMs ?? CANCEL_GRACE_MS);
+    this.terminateGraceMs = Math.max(
+      0,
+      options.terminateGraceMs ?? TERMINATE_GRACE_MS,
+    );
+    this.killGraceMs = Math.max(0, options.killGraceMs ?? KILL_GRACE_MS);
     this.authMethod =
       options.authMethod === undefined ? "cached_token" : options.authMethod;
     this.permissionMode = options.permissionMode ?? "default";
     this.onPermissionRequest = options.onPermissionRequest;
+    this.alwaysApprove = options.alwaysApprove ?? false;
     this.fileSystem = options.fileSystem ?? {};
     this.onUpdate = options.onUpdate;
-    this.onExtension = options.onExtension;
+    if (options.onExtension) this.extensionHandlers.add(options.onExtension);
     this.spawnProcess = options.spawn ?? defaultSpawn;
   }
 
@@ -279,6 +305,22 @@ export class AcpClient {
     return this.lastFailure;
   }
 
+  get isUsable(): boolean {
+    return (
+      !this.shutdownRequested &&
+      !this.childExited &&
+      this.state !== "disposed" &&
+      this.state !== "exited"
+    );
+  }
+
+  registerExtensionHandler(
+    handler: NonNullable<AcpClientOptions["onExtension"]>,
+  ): () => void {
+    this.extensionHandlers.add(handler);
+    return () => this.extensionHandlers.delete(handler);
+  }
+
   registerRequestHandler<Method extends keyof AcpAgentRequestMap>(
     method: Method,
     handler: RequestHandler<Method>,
@@ -292,6 +334,14 @@ export class AcpClient {
 
   async initialize(signal?: AbortSignal): Promise<AcpInitializeResult> {
     if (signal?.aborted) throw abortReason(signal);
+    if (!this.isUsable) {
+      throw (
+        this.lastFailure ??
+        new AcpError("Cannot initialize an exited or disposed AcpClient.", {
+          code: "CLIENT_DISPOSED",
+        })
+      );
+    }
     if (this.initialized) return this.initialized;
     if (this.initializePromise) return await this.initializePromise;
 
@@ -402,9 +452,46 @@ export class AcpClient {
     );
   }
 
+  async setConfigOption(
+    params: AcpSetConfigOptionParams,
+    signal?: AbortSignal,
+  ): Promise<AcpSetConfigOptionResult> {
+    return await this.request(
+      "session/set_config_option",
+      params,
+      this.requestTimeoutMs,
+      signal,
+    );
+  }
+
   async prompt(
     params: AcpPromptParams,
     options: AcpPromptOptions = {},
+  ): Promise<AcpPromptOutcome> {
+    const previous = this.sessionQueues.get(params.sessionId);
+    const operation = (previous ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        if (options.signal?.aborted) throw abortReason(options.signal);
+        return await this.promptInternal(params, options);
+      });
+    const tail = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionQueues.set(params.sessionId, tail);
+    try {
+      return await operation;
+    } finally {
+      if (this.sessionQueues.get(params.sessionId) === tail) {
+        this.sessionQueues.delete(params.sessionId);
+      }
+    }
+  }
+
+  private async promptInternal(
+    params: AcpPromptParams,
+    options: AcpPromptOptions,
   ): Promise<AcpPromptOutcome> {
     await this.initialize(options.signal);
     const signal = options.signal;
@@ -560,17 +647,17 @@ export class AcpClient {
         (sessionIds.length > 0 || this.cancellationRequested) &&
         !this.childExited
       ) {
-        await this.waitForExit(CANCEL_GRACE_MS);
+        await this.waitForExit(this.cancelGraceMs);
       }
     }
 
     if (!this.childExited) {
       this.child?.kill("SIGTERM");
-      await this.waitForExit(TERMINATE_GRACE_MS);
+      await this.waitForExit(this.terminateGraceMs);
     }
     if (!this.childExited) {
       this.child?.kill("SIGKILL");
-      await this.waitForExit(KILL_GRACE_MS);
+      await this.waitForExit(this.killGraceMs);
     }
 
     this.state = "disposed";
@@ -597,9 +684,9 @@ export class AcpClient {
   private async terminateAfterFailure(): Promise<void> {
     if (this.childExited || !this.child) return;
     this.child.kill("SIGTERM");
-    if (!(await this.waitForExit(TERMINATE_GRACE_MS))) {
+    if (!(await this.waitForExit(this.terminateGraceMs))) {
       this.child.kill("SIGKILL");
-      await this.waitForExit(KILL_GRACE_MS);
+      await this.waitForExit(this.killGraceMs);
     }
   }
 
@@ -851,7 +938,9 @@ export class AcpClient {
       }
       return;
     }
-    await this.invokeSafely(this.onExtension, notification);
+    for (const handler of this.extensionHandlers) {
+      await this.invokeSafely(handler, notification);
+    }
   }
 
   private async invokeSafely<T>(
@@ -931,7 +1020,7 @@ export class AcpClient {
         ? Promise.resolve(this.onPermissionRequest(request)).then((result) =>
             this.validatePermissionResult(request, result),
           )
-        : this.permissionMode === "bypassPermissions"
+        : this.permissionMode === "bypassPermissions" || this.alwaysApprove
           ? Promise.resolve(this.selectAllowOption(request))
           : Promise.reject(this.defaultPermissionError(request));
       return await Promise.race([decision, cancelled]);
@@ -972,7 +1061,7 @@ export class AcpClient {
     request: AcpRequestPermissionParams,
   ): AcpPermissionError {
     return new AcpPermissionError(
-      `Grok requested permission for tool call '${request.toolCall.toolCallId}', but permissionMode is 'default' and no onPermissionRequest callback is configured. Options: ${this.describePermissionOptions(request)}.`,
+      `Grok requested permission for tool call '${request.toolCall.toolCallId}', but permissionMode is '${this.permissionMode}' and no onPermissionRequest callback is configured. Options: ${this.describePermissionOptions(request)}.`,
     );
   }
 

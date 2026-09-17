@@ -42,24 +42,27 @@ class FixtureChild extends EventEmitter implements AcpChildProcess {
     JsonRpcRequest | JsonRpcNotification | JsonRpcResponse
   > = [];
   readonly killSignals: Array<NodeJS.Signals | number | undefined> = [];
-  private readonly groups = new Map<string, unknown[]>();
+  private readonly groups = new Map<string, unknown[][]>();
+  private readonly groupIndexes = new Map<string, number>();
   private readonly heldMethods: Set<string>;
   private exited = false;
 
   constructor(rows: FixtureRow[], heldMethods: Iterable<string> = []) {
     super();
     this.heldMethods = new Set(heldMethods);
-    let currentMethod: string | undefined;
+    let currentGroup: unknown[] | undefined;
     for (const row of rows) {
       if (
         row.dir === "out" &&
         isRecord(row.msg) &&
         typeof row.msg.method === "string"
       ) {
-        currentMethod = row.msg.method;
-        this.groups.set(currentMethod, []);
-      } else if (row.dir === "in" && currentMethod && isRecord(row.msg)) {
-        this.groups.get(currentMethod)?.push(row.msg);
+        currentGroup = [];
+        const methodGroups = this.groups.get(row.msg.method) ?? [];
+        methodGroups.push(currentGroup);
+        this.groups.set(row.msg.method, methodGroups);
+      } else if (row.dir === "in" && currentGroup && isRecord(row.msg)) {
+        currentGroup.push(row.msg);
       }
     }
 
@@ -115,7 +118,12 @@ class FixtureChild extends EventEmitter implements AcpChildProcess {
       this.send({ jsonrpc: "2.0", id: requestId, result: null });
       return;
     }
-    for (const original of this.groups.get(message.method) ?? []) {
+    const groups = this.groups.get(message.method) ?? [];
+    const groupIndex = this.groupIndexes.get(message.method) ?? 0;
+    const group =
+      groups[Math.min(groupIndex, Math.max(0, groups.length - 1))] ?? [];
+    this.groupIndexes.set(message.method, groupIndex + 1);
+    for (const original of group) {
       const response = structuredClone(original) as Record<string, unknown>;
       if ("id" in response && ("result" in response || "error" in response)) {
         response.id = requestId;
@@ -624,10 +632,50 @@ describe("GrokBuildLanguageModel", () => {
     });
   });
 
+  it("selects the model and effort through Grok 1.x session config options", async () => {
+    const { model, child } = fixtureModel(
+      "config-options-1x.jsonl",
+      false,
+      [],
+      "grok-4.5",
+    );
+    const result = await model.doGenerate(
+      promptOptions("ping", { reasoning: "low" }),
+    );
+    const configRequests = child.requests.filter(
+      (request) =>
+        "method" in request && request.method === "session/set_config_option",
+    );
+    expect(configRequests).toHaveLength(2);
+    expect(configRequests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          params: expect.objectContaining({
+            configId: "model",
+            value: "grok-4.5",
+          }),
+        }),
+        expect.objectContaining({
+          params: expect.objectContaining({
+            configId: "reasoning_effort",
+            value: "low",
+          }),
+        }),
+      ]),
+    );
+    expect(result.providerMetadata?.["grok-build"]).toMatchObject({
+      sessionId: "session-config-1x",
+      resolvedModel: "grok-4.5",
+      currentReasoningEffort: "low",
+      supportedReasoningEfforts: ["low", "high"],
+      agentVersion: "1.0.34",
+    });
+  });
+
   it.each([
     { unknown: true },
     { reasoningEffort: "extreme" },
-    { permissionMode: "acceptEdits" },
+    { permissionMode: "unattended" },
     { maxTurns: 0 },
     { session: { id: "one", resume: "two" } },
     {

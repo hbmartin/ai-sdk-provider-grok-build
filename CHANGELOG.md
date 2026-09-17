@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-09-16
+
+### Added
+
+- Pooled `grokAgent` ACP provider with per-session serialization, stale-client replacement, `close()`, and async disposal.
+- Stateless `grokExec` provider with incremental Grok 1.x NDJSON parsing, full headless flag coverage, bounded structured output, and request-local session metadata.
+- Native AI SDK 7 structured output through unchanged `--json-schema` payloads, including `$ref` and `$defs`.
+- Shared Grok CLI resolver, cached `>=1.0.0` version gate, opt-in `npx` fallback, expanded settings, Grok 1.x fixtures, documentation validation, and package import smoke testing.
+
+### Changed
+
+- ACP model and reasoning effort selection now uses advertised `session/set_config_option` choices.
+- Permission modes cover all six Grok CLI values while unhandled ACP permission requests remain fail-closed.
+- Version metadata is synchronized at `1.1.0`; documentation and limitations now describe Grok CLI 1.x and all three provider modes.
+
 ## [1.0.0] - 2026-07-13
 
 ### Changed

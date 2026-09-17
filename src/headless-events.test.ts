@@ -1,0 +1,128 @@
+import { describe, expect, it } from "vitest";
+import {
+  HeadlessEventNormalizer,
+  isHeadlessTerminalEvent,
+} from "./headless-events.js";
+
+describe("HeadlessEventNormalizer strictness", () => {
+  it.each([null, [], "text", 1])("rejects non-object output %#", (value) => {
+    expect(() => new HeadlessEventNormalizer().normalize(value)).toThrow(
+      "JSON objects",
+    );
+  });
+
+  it("rejects missing event types and malformed text", () => {
+    expect(() =>
+      new HeadlessEventNormalizer().normalize({ data: "x" }),
+    ).toThrow("must be a non-empty string");
+    expect(() =>
+      new HeadlessEventNormalizer().normalize({ type: "text", data: 1 }),
+    ).toThrow("'data' must be a string");
+  });
+
+  it("accepts snake-case tool fields and correlates failed results", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    expect(
+      normalizer.normalize({
+        type: "tool_call",
+        tool_call_id: "call",
+        tool_name: "shell",
+        raw_input: { command: "false" },
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        kind: "tool-call",
+        toolCallId: "call",
+        toolName: "shell",
+        title: "shell",
+      }),
+    );
+    expect(
+      normalizer.normalize({
+        type: "tool_call_update",
+        tool_call_id: "call",
+        status: "failed",
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        kind: "tool-result",
+        isError: true,
+        preliminary: false,
+      }),
+    );
+    expect(normalizer.finish()).toEqual([]);
+  });
+
+  it("rejects malformed and uncorrelated tool records", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    expect(() =>
+      normalizer.normalize({ type: "tool_call", toolName: "shell" }),
+    ).toThrow("toolCallId");
+    expect(() =>
+      normalizer.normalize({
+        type: "tool_call_update",
+        toolCallId: "missing",
+        status: "completed",
+      }),
+    ).toThrow("cannot be correlated");
+  });
+
+  it("rejects unknown statuses and non-final updates after completion", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    normalizer.normalize({
+      type: "tool_call",
+      id: "call",
+      name: "tool",
+      input: {},
+    });
+    expect(() =>
+      normalizer.normalize({
+        type: "tool_call_update",
+        id: "call",
+        status: "mystery",
+      }),
+    ).toThrow("Unknown Grok tool status");
+    normalizer.normalize({
+      type: "tool_call_update",
+      id: "call",
+      status: "completed",
+      output: "done",
+    });
+    expect(
+      normalizer.normalize({
+        type: "tool_call_update",
+        id: "call",
+        status: "completed",
+      }),
+    ).toHaveLength(1);
+    expect(() =>
+      normalizer.normalize({
+        type: "tool_call_update",
+        id: "call",
+        status: "pending",
+      }),
+    ).toThrow("after its final result");
+  });
+
+  it("fails completion when a tool call has no final result", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    normalizer.normalize({
+      type: "tool_call",
+      id: "call",
+      name: "tool",
+      input: {},
+    });
+    expect(() => normalizer.finish()).toThrow("before tool call 'call'");
+  });
+
+  it("recognizes only valid terminal events", () => {
+    expect(
+      isHeadlessTerminalEvent({ type: "end", stopReason: "EndTurn" }),
+    ).toBe(true);
+    expect(isHeadlessTerminalEvent({ type: "end" })).toBe(false);
+    expect(isHeadlessTerminalEvent({ type: "end", stopReason: "" })).toBe(
+      false,
+    );
+    expect(isHeadlessTerminalEvent(null)).toBe(false);
+  });
+});

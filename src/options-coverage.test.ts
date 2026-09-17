@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   grokBuildProviderOptionsSchema,
+  grokExecSettingsSchema,
   type GrokBuildProviderOptions,
 } from "./settings.js";
 
@@ -19,6 +20,8 @@ const validOptions = {
   ],
   maxTurns: 4,
   includeExtensionEvents: true,
+  alwaysApprove: true,
+  dangerouslySkipPermissions: false,
 } satisfies GrokBuildProviderOptions;
 
 const coverage = {
@@ -29,6 +32,8 @@ const coverage = {
   mcpServers: validOptions.mcpServers,
   maxTurns: validOptions.maxTurns,
   includeExtensionEvents: validOptions.includeExtensionEvents,
+  alwaysApprove: validOptions.alwaysApprove,
+  dangerouslySkipPermissions: validOptions.dangerouslySkipPermissions,
 } satisfies Record<keyof Required<GrokBuildProviderOptions>, unknown>;
 
 describe("grok-build provider options coverage", () => {
@@ -56,12 +61,57 @@ describe("grok-build provider options coverage", () => {
   });
 
   it.each([
-    [{ reasoningEffort: "xhigh" }],
-    [{ permissionMode: "acceptEdits" }],
+    [{ reasoningEffort: "ultra" }],
+    [{ permissionMode: "unattended" }],
     [{ maxTurns: 0 }],
     [{ session: { id: "" } }],
     [{ mcpServers: [{ name: "bad", command: "", args: [], env: [] }] }],
   ])("rejects invalid options %#", (value) => {
     expect(grokBuildProviderOptionsSchema.safeParse(value).success).toBe(false);
+  });
+});
+
+describe("Grok 1.x enum and session validation", () => {
+  it.each([
+    "default",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+    "plan",
+  ])("accepts permission mode %s", (permissionMode) => {
+    expect(grokExecSettingsSchema.safeParse({ permissionMode }).success).toBe(
+      true,
+    );
+  });
+
+  it.each(["none", "minimal", "low", "medium", "high", "xhigh", "max"])(
+    "accepts reasoning effort %s",
+    (reasoningEffort) => {
+      expect(
+        grokExecSettingsSchema.safeParse({ reasoningEffort }).success,
+      ).toBe(true);
+    },
+  );
+
+  it.each([
+    { id: "new-session" },
+    { resume: "source-session" },
+    { continue: true },
+    { resume: "source-session", fork: true },
+    { continue: true, fork: true },
+    { resume: "source-session", fork: true, id: "named-fork" },
+    { continue: true, fork: true, id: "named-fork" },
+  ])("accepts valid session controls %#", (session) => {
+    expect(grokExecSettingsSchema.safeParse({ session }).success).toBe(true);
+  });
+
+  it.each([
+    { resume: "source-session", continue: true },
+    { fork: true },
+    { id: "invalid", resume: "source-session" },
+    { id: "invalid", continue: true },
+  ])("rejects invalid session controls %#", (session) => {
+    expect(grokExecSettingsSchema.safeParse({ session }).success).toBe(false);
   });
 });
