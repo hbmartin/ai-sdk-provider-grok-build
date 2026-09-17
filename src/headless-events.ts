@@ -48,6 +48,29 @@ interface ToolState {
   finalEmitted: boolean;
 }
 
+function mayAffectStreamSemantics(type: string): boolean {
+  if (type === "auto_compact_completed") return false;
+  const tokens = type
+    .replace(/([a-z\d])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z\d]+/)
+    .filter(Boolean);
+  return tokens.some((token) =>
+    [
+      "tool",
+      "permission",
+      "usage",
+      "complete",
+      "completed",
+      "completion",
+      "finish",
+      "finished",
+      "end",
+      "ended",
+    ].includes(token),
+  );
+}
+
 /** Generation-neutral normalization for Grok 1.x streaming-json records. */
 export class HeadlessEventNormalizer {
   private active?: { type: "text" | "reasoning"; id: string };
@@ -101,6 +124,11 @@ export class HeadlessEventNormalizer {
       );
       if (input === undefined) {
         throw new AcpProtocolError("Grok tool input was not JSON-compatible.", {
+          data: raw,
+        });
+      }
+      if (this.tools.has(id)) {
+        throw new AcpProtocolError(`Duplicate Grok tool call ID '${id}'.`, {
           data: raw,
         });
       }
@@ -165,10 +193,7 @@ export class HeadlessEventNormalizer {
     if (type === "usage" || type === "end" || type === "available_commands") {
       return events;
     }
-    if (
-      ["complete", "completion", "finish"].includes(type) ||
-      /^(?:tool|permission)_/i.test(type)
-    ) {
+    if (mayAffectStreamSemantics(type)) {
       throw new AcpProtocolError(
         `Unknown Grok headless event '${type}' may affect completion, usage, permissions, or tool correlation.`,
         { data: raw },

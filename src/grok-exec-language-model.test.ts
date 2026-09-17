@@ -308,11 +308,37 @@ describe("GrokExecLanguageModel", () => {
     expect(args).not.toContain("--permission-mode");
   });
 
-  it("always passes the default permission mode", async () => {
+  it("defaults headless execution to the non-interactive dontAsk mode", async () => {
     const { model, args } = fixtureModel(`${textToolFixture}\n`);
     await model.doGenerate(callOptions());
     const index = args.indexOf("--permission-mode");
-    expect(args[index + 1]).toBe("default");
+    expect(args[index + 1]).toBe("dontAsk");
+  });
+
+  it("does not double-count OpenAI-style cached input tokens", async () => {
+    const rows = [
+      { type: "text", data: "done" },
+      {
+        type: "end",
+        stopReason: "EndTurn",
+        sessionId: "session-openai-usage",
+        usage: {
+          input_tokens: 125,
+          cached_tokens: 98,
+          output_tokens: 48,
+        },
+      },
+    ];
+    const { model } = fixtureModel(
+      `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`,
+    );
+    const result = await model.doGenerate(callOptions());
+    expect(result.usage.inputTokens).toEqual({
+      total: 125,
+      noCache: 27,
+      cacheRead: 98,
+      cacheWrite: undefined,
+    });
   });
 
   it("keeps sequential and concurrent reasoning effort overrides call-local", async () => {

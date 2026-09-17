@@ -668,6 +668,58 @@ describe("GrokBuildLanguageModel", () => {
     ).toBe(false);
   });
 
+  it("captures pre-session extensions and filters other session notifications", async () => {
+    const { model, child } = fixtureModel("text-only.jsonl", true, [
+      "session/new",
+    ]);
+    const pending = model.doStream(promptOptions("inspect extensions"));
+    await new Promise((resolve) => setImmediate(resolve));
+    const sessionRequest = child.requests.find(
+      (message) => "method" in message && message.method === "session/new",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      method: "_x.ai/global/update",
+      params: { value: "initialization" },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      method: "_x.ai/session/extension",
+      params: { sessionId: "session-one", value: "matching" },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      method: "_x.ai/session/extension",
+      params: { sessionId: "session-other", value: "other" },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: sessionRequest.id,
+      result: { sessionId: "session-one" },
+    });
+
+    const parts = await collect((await pending).stream);
+    const raw = parts
+      .filter((part) => part.type === "raw")
+      .map((part) => part.rawValue);
+    expect(raw).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ method: "_x.ai/global/update" }),
+        expect.objectContaining({
+          method: "_x.ai/session/extension",
+          params: expect.objectContaining({ value: "matching" }),
+        }),
+      ]),
+    );
+    expect(raw).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          params: expect.objectContaining({ value: "other" }),
+        }),
+      ]),
+    );
+  });
+
   it("warns when a requested model is absent from the advertised catalog", async () => {
     const { model } = fixtureModel(
       "text-only.jsonl",

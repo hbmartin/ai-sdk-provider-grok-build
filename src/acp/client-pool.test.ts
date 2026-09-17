@@ -32,6 +32,36 @@ describe("AcpClientPool", () => {
     await pool.close();
   });
 
+  it("canonicalizes defaults and filesystem handler identities", async () => {
+    const readTextFile = async () => ({ content: "fixture" });
+    const pool = new AcpClientPool();
+    const first = pool.acquire({ fileSystem: { readTextFile } });
+    expect(
+      pool.acquire({
+        executable: "grok",
+        requestTimeoutMs: 30_000,
+        permissionMode: "default",
+        alwaysApprove: false,
+        fileSystem: { readTextFile },
+      }),
+    ).toBe(first);
+    await pool.close();
+  });
+
+  it("separates constructor-bound update and extension handlers", async () => {
+    const pool = new AcpClientPool();
+    const first = pool.acquire({
+      onUpdate: () => undefined,
+      onExtension: () => undefined,
+    });
+    const second = pool.acquire({
+      onUpdate: () => undefined,
+      onExtension: () => undefined,
+    });
+    expect(second).not.toBe(first);
+    await pool.close();
+  });
+
   it("replaces disposed clients on the next acquisition", async () => {
     const pool = new AcpClientPool();
     const first = pool.acquire({ executable: "grok" });
@@ -89,5 +119,40 @@ describe("AcpClientPool", () => {
     await expect(initialization).rejects.toMatchObject({
       code: "CLIENT_DISPOSED",
     });
+  });
+
+  it("does not evict a leased client between generation requests", async () => {
+    const pool = new AcpClientPool({ maxClients: 1 });
+    const first = pool.acquire({ cwd: "/one" });
+    const release = first.acquireLease();
+    expect(() => pool.acquire({ cwd: "/two" })).toThrowError(
+      expect.objectContaining({ code: "POOL_CAPACITY_EXCEEDED" }),
+    );
+
+    release();
+    const second = pool.acquire({ cwd: "/two" });
+    expect(second).not.toBe(first);
+    await vi.waitFor(() => expect(first.isUsable).toBe(false));
+    await pool.close();
+  });
+
+  it("handles and drains detached disposal failures", async () => {
+    const pool = new AcpClientPool({ maxClients: 1 });
+    const first = pool.acquire({ cwd: "/one" });
+    let rejectDisposal!: (reason: unknown) => void;
+    const disposal = new Promise<void>((_resolve, reject) => {
+      rejectDisposal = reject;
+    });
+    const dispose = vi.spyOn(first, "dispose").mockReturnValue(disposal);
+    pool.acquire({ cwd: "/two" });
+    let closed = false;
+    const closing = pool.close().then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+    rejectDisposal(new Error("teardown failed"));
+    await expect(closing).resolves.toBeUndefined();
+    expect(dispose).toHaveBeenCalledOnce();
   });
 });

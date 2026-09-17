@@ -5,11 +5,14 @@ import {
 } from "./headless-events.js";
 
 describe("HeadlessEventNormalizer strictness", () => {
-  it.each([null, [], "text", 1])("rejects non-object output %#", (value) => {
-    expect(() => new HeadlessEventNormalizer().normalize(value)).toThrow(
-      "JSON objects",
-    );
-  });
+  it.each([[null], [[]], ["text"], [1]])(
+    "rejects non-object output %#",
+    (value) => {
+      expect(() => new HeadlessEventNormalizer().normalize(value)).toThrow(
+        "JSON objects",
+      );
+    },
+  );
 
   it("rejects missing event types and malformed text", () => {
     expect(() =>
@@ -65,6 +68,31 @@ describe("HeadlessEventNormalizer strictness", () => {
         status: "completed",
       }),
     ).toThrow("cannot be correlated");
+  });
+
+  it("rejects duplicate tool-call IDs before replacing correlation state", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    normalizer.normalize({
+      type: "tool_call",
+      id: "call",
+      name: "first",
+      input: {},
+    });
+    expect(() =>
+      normalizer.normalize({
+        type: "tool_call",
+        id: "call",
+        name: "second",
+        input: {},
+      }),
+    ).toThrow("Duplicate Grok tool call ID 'call'");
+    expect(
+      normalizer.normalize({
+        type: "tool_call_update",
+        id: "call",
+        status: "completed",
+      }),
+    ).toContainEqual(expect.objectContaining({ toolName: "first" }));
   });
 
   it("rejects unknown statuses and non-final updates after completion", () => {
@@ -152,6 +180,18 @@ describe("HeadlessEventNormalizer strictness", () => {
         ]),
       );
     }
+  });
+
+  it.each([
+    "usage_delta",
+    "completion_update",
+    "session_end",
+    "pre_tool_call",
+    "permission-result",
+  ])("rejects unknown semantic event family %s", (type) => {
+    expect(() => new HeadlessEventNormalizer().normalize({ type })).toThrow(
+      "may affect completion, usage, permissions, or tool correlation",
+    );
   });
 
   it("surfaces explicit error event messages", () => {

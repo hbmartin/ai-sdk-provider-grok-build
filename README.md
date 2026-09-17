@@ -59,7 +59,7 @@ After `session/new` or `session/load`, the provider uses ACP `session/set_config
 
 ### `grokAgent`: pooled persistent ACP
 
-`grokAgent` reuses clients by process-affecting configuration. Model and effort do not split the pool because Grok 1.x makes them session-scoped. Prompts for one session are serialized; different sessions can run concurrently.
+`grokAgent` reuses clients by effective process and callback configuration. Model and effort do not split the pool because Grok 1.x makes them session-scoped. Prompts and configuration changes for one session are serialized; different sessions can run concurrently.
 
 ```ts
 import { generateText } from "ai";
@@ -81,7 +81,7 @@ try {
 }
 ```
 
-`close()` stops new acquisitions, cancels active sessions, and awaits the bounded cancel → `SIGTERM` → `SIGKILL` ladder. `await agent[Symbol.asyncDispose]()` is equivalent. Calling one of them is mandatory for pooled providers, including the exported `grokAgent` singleton, because pooled child processes deliberately have no idle timer or shutdown hook. The pool defaults to eight process identities; at capacity it evicts the least-recently-used idle client and rejects a new identity with `POOL_CAPACITY_EXCEEDED` when all clients are active. An exited pooled client is replaced on the next acquisition.
+`close()` stops new acquisitions, cancels active sessions, and awaits the bounded cancel → `SIGTERM` → `SIGKILL` ladder, including detached eviction work. `await agent[Symbol.asyncDispose]()` is equivalent. Calling one of them is mandatory for pooled providers, including the exported `grokAgent` singleton, because pooled child processes deliberately have no idle timer or shutdown hook. The pool defaults to eight process identities; at capacity it evicts the least-recently-used idle client and rejects a new identity with `POOL_CAPACITY_EXCEEDED` when all clients are active. Active generation leases prevent eviction between ACP requests. An exited pooled client is replaced on the next acquisition.
 
 ### `grokExec`: headless and native schemas
 
@@ -102,7 +102,7 @@ for await (const part of result.fullStream) {
 }
 ```
 
-Every mode passes `--permission-mode` explicitly, including `"default"`, so ambient user or repository settings cannot silently substitute another mode. `alwaysApprove` and `dangerouslySkipPermissions` must be explicit.
+Every mode passes `--permission-mode` explicitly, so ambient user or repository settings cannot silently substitute another mode. `grokExec` defaults to `"dontAsk"` because its child has no interactive input channel; ACP defaults to `"default"` because it can answer permission requests. `alwaysApprove` and `dangerouslySkipPermissions` must be explicit.
 
 ## Structured output
 
@@ -141,7 +141,7 @@ Shared process settings are available in every mode:
 | `cwd`, `env`              | Child working directory and environment                    |
 | `apiKey`, `xaiApiBaseUrl` | Populate `XAI_API_KEY` and `XAI_API_BASE_URL`              |
 | `logger`, `verbose`       | Diagnostics (`logger: false` disables them)                |
-| `timeouts`                | Request, prompt, terminate, and kill bounds                |
+| `timeouts`                | ACP request, prompt, terminate, and kill bounds            |
 | `maxOutputBytes`          | JSON-mode output ceiling; defaults to 16 MiB               |
 | `defaultModel`            | Model used when the provider is called without an argument |
 
@@ -198,7 +198,7 @@ const metadata = result.finalStep.providerMetadata?.["grok-build"];
 console.log(metadata?.sessionId, metadata?.requestId);
 ```
 
-ACP metadata can also include `promptId`, resolved model, effort, advertised model catalog, agent version, and redacted per-model usage. ACP accounting retains Grok's total-input semantics. Headless metadata includes its session ID, request ID, stop reason, resolved model, and redacted model usage. For headless calls, `input_tokens` maps to no-cache input, cache-read and cache-creation values map to their respective fields, and input total is their sum. Terminal `end` usage is authoritative.
+ACP metadata can also include `promptId`, resolved model, effort, advertised model catalog, agent version, and redacted per-model usage. ACP accounting retains Grok's total-input semantics. Headless metadata includes its session ID, request ID, stop reason, resolved model, and redacted model usage. Grok/Anthropic-style headless records treat `input_tokens` as non-cached input and add cache-read/cache-creation components for the total. OpenAI-style records treat `input_tokens` or `prompt_tokens` as the total and subtract `cached_tokens` for no-cache input when valid. Terminal `end` usage is authoritative.
 
 ## Tools, permissions, and cancellation
 
@@ -216,11 +216,15 @@ Roles and completed tool history are serialized as an explicit transcript. Textu
 
 Raw ACP/headless events, tool inputs/outputs, usage, model catalogs, and extension metadata pass through credential redaction. Unknown benign events are preserved as redacted raw parts with one warning. Unknown events that could affect completion, usage, permissions, or tool correlation fail with a protocol error.
 
+## Live verification
+
+`npm run test:live` builds the package and runs an opt-in smoke test against the installed, authenticated Grok CLI. It verifies the CLI version, implicit headless `dontAsk` behavior, native usage invariants, and a pooled ACP generation in a temporary directory. It is intentionally excluded from CI because it consumes account usage and may create ordinary Grok session metadata.
+
 ## More examples and limitations
 
 See [examples](examples/README.md), [session continuity](docs/session-continuity.md), [known limitations](LIMITATIONS.md), and the fixture-backed [gap analysis](GAP_ANALYSIS.md).
 
-The root export includes `AcpClient` and its protocol/process types as a supported low-level surface. `embeddingModel()` and `imageModel()` throw `NoSuchModelError`; other non-language provider factories are not implemented.
+The root export includes `AcpClient` and its protocol/process types as a supported low-level surface. Its idempotent `acquireLease()` method keeps a client non-idle across a multi-request lifecycle and is intended primarily for pooled integrations. `embeddingModel()` and `imageModel()` throw `NoSuchModelError`; other non-language provider factories are not implemented.
 
 ## License
 

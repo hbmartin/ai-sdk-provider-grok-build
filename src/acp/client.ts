@@ -123,6 +123,27 @@ export interface AcpClientOptions {
   spawn?: AcpSpawnFactory;
 }
 
+/** @internal Effective process and callback settings shared by the client pool. */
+export interface ResolvedAcpClientOptions {
+  executable: string;
+  args: readonly string[];
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+  requestTimeoutMs: number;
+  stderrLimit: number;
+  cancelGraceMs: number;
+  terminateGraceMs: number;
+  killGraceMs: number;
+  authMethod: string | false;
+  permissionMode: PermissionMode;
+  alwaysApprove: boolean;
+  onPermissionRequest?: PermissionHandler;
+  fileSystem: AcpFileSystemSettings;
+  onUpdate?: AcpClientOptions["onUpdate"];
+  onExtension?: AcpClientOptions["onExtension"];
+  spawn: AcpSpawnFactory;
+}
+
 export interface AcpPromptOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -199,6 +220,35 @@ function defaultSpawn(
   options: AcpSpawnOptions,
 ): AcpChildProcess {
   return spawn(executable, [...args], options);
+}
+
+/** @internal Resolve defaults once so construction and pooling cannot drift. */
+export function resolveAcpClientOptions(
+  options: AcpClientOptions = {},
+): ResolvedAcpClientOptions {
+  return {
+    executable: options.executable ?? "grok",
+    args: options.args ?? DEFAULT_ARGS,
+    env: { ...process.env, ...options.env },
+    cwd: options.cwd,
+    requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    stderrLimit: Math.max(0, options.stderrLimit ?? DEFAULT_STDERR_LIMIT),
+    cancelGraceMs: Math.max(0, options.cancelGraceMs ?? CANCEL_GRACE_MS),
+    terminateGraceMs: Math.max(
+      0,
+      options.terminateGraceMs ?? TERMINATE_GRACE_MS,
+    ),
+    killGraceMs: Math.max(0, options.killGraceMs ?? KILL_GRACE_MS),
+    authMethod:
+      options.authMethod === undefined ? "cached_token" : options.authMethod,
+    permissionMode: options.permissionMode ?? "default",
+    alwaysApprove: options.alwaysApprove ?? false,
+    onPermissionRequest: options.onPermissionRequest,
+    fileSystem: options.fileSystem ?? {},
+    onUpdate: options.onUpdate,
+    onExtension: options.onExtension,
+    spawn: options.spawn ?? defaultSpawn,
+  };
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -282,30 +332,27 @@ export class AcpClient {
   private shutdownRequested = false;
   private cancellationRequested = false;
   private disposePromise?: Promise<void>;
+  private activeLeases = 0;
 
   constructor(options: AcpClientOptions = {}) {
-    this.executable = options.executable ?? "grok";
-    this.args = options.args ?? DEFAULT_ARGS;
-    this.env = { ...process.env, ...options.env };
-    this.cwd = options.cwd;
-    this.requestTimeoutMs =
-      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    this.stderrLimit = Math.max(0, options.stderrLimit ?? DEFAULT_STDERR_LIMIT);
-    this.cancelGraceMs = Math.max(0, options.cancelGraceMs ?? CANCEL_GRACE_MS);
-    this.terminateGraceMs = Math.max(
-      0,
-      options.terminateGraceMs ?? TERMINATE_GRACE_MS,
-    );
-    this.killGraceMs = Math.max(0, options.killGraceMs ?? KILL_GRACE_MS);
-    this.authMethod =
-      options.authMethod === undefined ? "cached_token" : options.authMethod;
-    this.permissionMode = options.permissionMode ?? "default";
-    this.onPermissionRequest = options.onPermissionRequest;
-    this.alwaysApprove = options.alwaysApprove ?? false;
-    this.fileSystem = options.fileSystem ?? {};
-    this.onUpdate = options.onUpdate;
-    if (options.onExtension) this.extensionHandlers.add(options.onExtension);
-    this.spawnProcess = options.spawn ?? defaultSpawn;
+    const resolved = resolveAcpClientOptions(options);
+    this.executable = resolved.executable;
+    this.args = resolved.args;
+    this.env = resolved.env;
+    this.cwd = resolved.cwd;
+    this.requestTimeoutMs = resolved.requestTimeoutMs;
+    this.stderrLimit = resolved.stderrLimit;
+    this.cancelGraceMs = resolved.cancelGraceMs;
+    this.terminateGraceMs = resolved.terminateGraceMs;
+    this.killGraceMs = resolved.killGraceMs;
+    this.authMethod = resolved.authMethod;
+    this.permissionMode = resolved.permissionMode;
+    this.onPermissionRequest = resolved.onPermissionRequest;
+    this.alwaysApprove = resolved.alwaysApprove;
+    this.fileSystem = resolved.fileSystem;
+    this.onUpdate = resolved.onUpdate;
+    if (resolved.onExtension) this.extensionHandlers.add(resolved.onExtension);
+    this.spawnProcess = resolved.spawn;
   }
 
   get capabilities(): AcpInitializeResult | undefined {
@@ -332,12 +379,35 @@ export class AcpClient {
   get isIdle(): boolean {
     return (
       this.isUsable &&
+      this.activeLeases === 0 &&
       this.initializePromise === undefined &&
       this.pending.size === 0 &&
       this.activeSessions.size === 0 &&
       this.sessionQueues.size === 0 &&
       this.pendingPermissions.size === 0
     );
+  }
+
+  /**
+   * Hold this client across a multi-request operation such as one generation.
+   * This is primarily intended for integrations that pool AcpClient instances.
+   */
+  acquireLease(): () => void {
+    if (!this.isUsable) {
+      throw (
+        this.lastFailure ??
+        new AcpError("Cannot lease an exited or disposed AcpClient.", {
+          code: "CLIENT_DISPOSED",
+        })
+      );
+    }
+    this.activeLeases++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeLeases = Math.max(0, this.activeLeases - 1);
+    };
   }
 
   registerExtensionHandler(
@@ -489,11 +559,16 @@ export class AcpClient {
     params: AcpSetConfigOptionParams,
     signal?: AbortSignal,
   ): Promise<AcpSetConfigOptionResult> {
-    return await this.request(
-      "session/set_config_option",
-      params,
-      this.requestTimeoutMs,
+    return await this.enqueueSessionOperation(
+      params.sessionId,
       signal,
+      async () =>
+        await this.request(
+          "session/set_config_option",
+          params,
+          this.requestTimeoutMs,
+          signal,
+        ),
     );
   }
 

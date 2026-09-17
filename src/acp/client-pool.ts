@@ -1,4 +1,8 @@
-import { AcpClient, type AcpClientOptions } from "./client.js";
+import {
+  AcpClient,
+  resolveAcpClientOptions,
+  type AcpClientOptions,
+} from "./client.js";
 import { AcpError } from "./errors.js";
 
 const identities = new WeakMap<object, number>();
@@ -24,6 +28,12 @@ function sortedEnvironment(env: NodeJS.ProcessEnv | undefined) {
     : undefined;
 }
 
+function settingIdentity(
+  value: boolean | object | undefined,
+): boolean | number | undefined {
+  return typeof value === "boolean" ? value : identity(value);
+}
+
 /** A provider-local pool keyed only by options that affect process behavior. */
 export class AcpClientPool {
   private readonly clients = new Map<
@@ -32,6 +42,7 @@ export class AcpClientPool {
   >();
   private readonly maxClients: number;
   private usageClock = 0;
+  private readonly pendingDisposals = new Set<Promise<void>>();
   private closing = false;
   private closePromise?: Promise<void>;
 
@@ -49,22 +60,26 @@ export class AcpClientPool {
         code: "PROVIDER_CLOSED",
       });
     }
+    const resolved = resolveAcpClientOptions(options);
     const key = JSON.stringify({
-      executable: options.executable,
-      args: options.args,
-      cwd: options.cwd,
-      env: sortedEnvironment(options.env),
-      requestTimeoutMs: options.requestTimeoutMs,
-      stderrLimit: options.stderrLimit,
-      cancelGraceMs: options.cancelGraceMs,
-      terminateGraceMs: options.terminateGraceMs,
-      killGraceMs: options.killGraceMs,
-      authMethod: options.authMethod,
-      permissionMode: options.permissionMode,
-      alwaysApprove: options.alwaysApprove,
-      permissionHandler: identity(options.onPermissionRequest),
-      fileSystem: identity(options.fileSystem),
-      spawn: identity(options.spawn),
+      executable: resolved.executable,
+      args: resolved.args,
+      cwd: resolved.cwd,
+      env: sortedEnvironment(resolved.env),
+      requestTimeoutMs: resolved.requestTimeoutMs,
+      stderrLimit: resolved.stderrLimit,
+      cancelGraceMs: resolved.cancelGraceMs,
+      terminateGraceMs: resolved.terminateGraceMs,
+      killGraceMs: resolved.killGraceMs,
+      authMethod: resolved.authMethod,
+      permissionMode: resolved.permissionMode,
+      alwaysApprove: resolved.alwaysApprove,
+      permissionHandler: identity(resolved.onPermissionRequest),
+      readTextFile: settingIdentity(resolved.fileSystem.readTextFile),
+      writeTextFile: settingIdentity(resolved.fileSystem.writeTextFile),
+      updateHandler: identity(resolved.onUpdate),
+      extensionHandler: identity(resolved.onExtension),
+      spawn: identity(resolved.spawn),
     });
     const existing = this.clients.get(key);
     if (existing?.client.isUsable) {
@@ -73,12 +88,12 @@ export class AcpClientPool {
     }
     if (existing) {
       this.clients.delete(key);
-      void existing.client.dispose();
+      this.disposeDetached(existing.client);
     }
     for (const [staleKey, entry] of this.clients) {
       if (!entry.client.isUsable) {
         this.clients.delete(staleKey);
-        void entry.client.dispose();
+        this.disposeDetached(entry.client);
       }
     }
     if (this.clients.size >= this.maxClients) {
@@ -92,7 +107,7 @@ export class AcpClientPool {
         );
       }
       this.clients.delete(idle[0]);
-      void idle[1].client.dispose();
+      this.disposeDetached(idle[1].client);
     }
     const client = new AcpClient(options);
     this.clients.set(key, { client, lastUsed: ++this.usageClock });
@@ -101,13 +116,21 @@ export class AcpClientPool {
 
   async close(): Promise<void> {
     this.closing = true;
-    this.closePromise ??= Promise.allSettled(
-      [...this.clients.values()].map(
-        async ({ client }) => await client.dispose(),
-      ),
-    ).then(() => {
+    this.closePromise ??= (async () => {
+      await Promise.allSettled([
+        ...[...this.clients.values()].map(
+          async ({ client }) => await client.dispose(),
+        ),
+        ...this.pendingDisposals,
+      ]);
       this.clients.clear();
-    });
+    })();
     await this.closePromise;
+  }
+
+  private disposeDetached(client: AcpClient): void {
+    const disposal = client.dispose().catch(() => undefined);
+    this.pendingDisposals.add(disposal);
+    void disposal.then(() => this.pendingDisposals.delete(disposal));
   }
 }

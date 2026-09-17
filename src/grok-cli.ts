@@ -62,6 +62,12 @@ async function findOnPath(
     if (!directory) continue;
     for (const extension of extensions) {
       const candidate = join(directory, `${name}${extension}`);
+      if (
+        process.platform === "win32" &&
+        [".cmd", ".bat"].includes(extname(candidate).toLowerCase())
+      ) {
+        continue;
+      }
       if (await executable(candidate)) return candidate;
     }
   }

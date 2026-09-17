@@ -635,6 +635,62 @@ describe("AcpClient fixture replay", () => {
     await client.dispose();
   });
 
+  it("serializes session configuration behind a prompt for the same session", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+      "session/set_config_option",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    const prompt = client.prompt({
+      sessionId: "existing-session",
+      prompt: [{ type: "text", text: "wait" }],
+    });
+    const configuration = client.setConfigOption({
+      sessionId: "existing-session",
+      configId: "model",
+      value: "grok-4.5",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(
+      child.requests.some(
+        (message) =>
+          "method" in message && message.method === "session/set_config_option",
+      ),
+    ).toBe(false);
+
+    const promptRequest = child.requests.find(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: promptRequest.id,
+      result: { stopReason: "end_turn" },
+    });
+    await prompt;
+    await new Promise((resolve) => setImmediate(resolve));
+    const configRequest = child.requests.find(
+      (message) =>
+        "method" in message && message.method === "session/set_config_option",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: configRequest.id,
+      result: { configOptions: [] },
+    });
+    await expect(configuration).resolves.toEqual({ configOptions: [] });
+    await client.dispose();
+  });
+
+  it("keeps a client non-idle until its generation lease is released", () => {
+    const client = new AcpClient();
+    const release = client.acquireLease();
+    expect(client.isIdle).toBe(false);
+    release();
+    release();
+    expect(client.isIdle).toBe(true);
+  });
+
   it("allows prompts for different sessions to run concurrently", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/prompt",

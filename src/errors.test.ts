@@ -7,7 +7,12 @@ import {
   AcpProcessExitError,
   AcpSpawnError,
 } from "./acp/errors.js";
-import { isMissingExecutableError, mapAcpError } from "./errors.js";
+import {
+  GrokCliError,
+  isMissingExecutableError,
+  mapAcpError,
+  mapGrokExecError,
+} from "./errors.js";
 import { createGrokBuild } from "./grok-build-provider.js";
 
 describe("mapAcpError", () => {
@@ -83,5 +88,53 @@ describe("mapAcpError", () => {
 
     expect(error).toBeInstanceOf(APICallError);
     expect(isMissingExecutableError(error)).toBe(true);
+  });
+});
+
+describe("mapGrokExecError", () => {
+  it("does not classify launch paths containing auth as credential failures", () => {
+    const mapped = mapGrokExecError(
+      new GrokCliError("Failed to start /opt/auth-tools/grok", {
+        code: "ENOENT",
+      }),
+    );
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toMatchObject({ isRetryable: false });
+  });
+
+  it("uses bounded authentication phrases for headless failures", () => {
+    expect(
+      mapGrokExecError(
+        new GrokCliError("AuthRequired", {
+          code: "GROK_CLI_HEADLESS_ERROR",
+        }),
+      ),
+    ).toBeInstanceOf(LoadAPIKeyError);
+    expect(
+      mapGrokExecError(
+        new GrokCliError("authoring service unavailable", {
+          code: "GROK_CLI_HEADLESS_ERROR",
+        }),
+      ),
+    ).toBeInstanceOf(APICallError);
+  });
+
+  it("retries only pre-dispatch spawn failures", () => {
+    expect(
+      mapGrokExecError(
+        new GrokCliError("spawn failed", {
+          code: "GROK_CLI_SPAWN_FAILED",
+        }),
+      ),
+    ).toMatchObject({ isRetryable: true });
+    expect(
+      mapGrokExecError(
+        new GrokCliError("process exited", {
+          code: "GROK_CLI_PROCESS_EXIT",
+          exitCode: 9,
+        }),
+      ),
+    ).toMatchObject({ isRetryable: false });
   });
 });

@@ -11,7 +11,7 @@ The resolver checks these sources in order:
 3. A native `grok` executable on `PATH`.
 4. `npx -y @xai-official/grok@^1`, only with `allowNpx: true` and only on non-Windows platforms.
 
-The first matching source wins. Every resolved command receives `--no-auto-update`, and the provider performs a cached, 30-second version check by default. `timeouts.requestMs` changes that bound for model calls. A caller abort stops only that caller's wait; it does not terminate or invalidate a version check shared with another call.
+The first matching source wins. Every resolved command receives `--no-auto-update`, and the provider performs a cached, independent 30-second version check by default. `timeouts.requestMs` applies only to ACP JSON-RPC requests; direct low-level callers can override the version bound with `GrokVersionCheckOptions.timeoutMs`. A caller abort stops only that caller's wait; it does not terminate or invalidate a version check shared with another call.
 
 ## Recommended configurations
 
@@ -40,10 +40,10 @@ With that option enabled, a repository-controlled `node_modules/@xai-official/gr
 
 ## Windows
 
-Windows requires a native Grok executable through `PATH` or `executablePath`. The provider rejects `.cmd` and `.bat` launchers with `GROK_CLI_WINDOWS_SCRIPT_UNSUPPORTED`, and it does not use the `npx` fallback. Point `executablePath` at the native executable itself, not at a command-script shim.
+Windows requires a native Grok executable through `PATH` or `executablePath`. PATH lookup skips `.cmd` and `.bat` shims and continues searching for a native executable; an explicit script path is rejected with `GROK_CLI_WINDOWS_SCRIPT_UNSUPPORTED`. The provider does not use package-bin discovery or the `npx` fallback on Windows. Point `executablePath` at the native executable itself, not at a command-script shim.
 
 ## Permissions and environment
 
-Binary trust is separate from tool permission policy. The provider always supplies `--permission-mode`, including `default`, but the selected Grok process still receives the configured `cwd` and environment and may execute provider-owned tools. Limit secrets in `env`, scope `cwd`, configure sandbox and tool rules, and avoid `alwaysApprove` or `dangerouslySkipPermissions` outside an isolated environment.
+Binary trust is separate from tool permission policy. The provider always supplies `--permission-mode`: headless `grokExec` defaults to `dontAsk`, while ACP defaults to `default` because it has a permission-response channel. The selected Grok process still receives the configured `cwd` and environment and may execute provider-owned tools. Limit secrets in `env`, scope `cwd`, configure sandbox and tool rules, and avoid `alwaysApprove` or `dangerouslySkipPermissions` outside an isolated environment.
 
 Version failures are typed so applications can distinguish missing binaries, unsupported Windows launchers, timeouts, unsupported versions, and unrecognized output. Prompt failures after dispatch are non-retryable because the process may already have changed external state.

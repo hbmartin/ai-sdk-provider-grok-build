@@ -56,6 +56,7 @@ export interface GrokBuildLanguageModelOptions {
 
 interface PreparedCall {
   client: AcpClient;
+  releaseClientLease(): void;
   sessionId: string;
   prompt: Awaited<ReturnType<typeof mapGrokBuildPrompt>>["prompt"];
   warnings: SharedV4Warning[];
@@ -370,7 +371,11 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
           .finally(async () => {
             options.abortSignal?.removeEventListener("abort", forwardAbort);
             detachExtensionConsumer();
-            if (prepared.disposeClient) await prepared.client.dispose();
+            try {
+              if (prepared.disposeClient) await prepared.client.dispose();
+            } finally {
+              prepared.releaseClientLease();
+            }
           });
       },
       cancel: (reason) => {
@@ -464,7 +469,6 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       await ensureGrokCliVersion(resolvedCommand, {
         cwd: this.settings.cwd,
         env,
-        timeoutMs: this.settings.timeouts?.requestMs,
         signal,
       });
     }
@@ -502,6 +506,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       terminateGraceMs: this.settings.timeouts?.terminateGraceMs,
       killGraceMs: this.settings.timeouts?.killGraceMs,
     });
+    const releaseClientLease = client.acquireLease();
     let extensionConsumer:
       | ((event: AcpExtensionNotification) => void)
       | undefined;
@@ -529,6 +534,22 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       }
       if (extensionConsumer) extensionConsumer(event);
       else extensionEvents.push(event);
+    };
+    unregisterExtension = client.registerExtensionHandler(handleExtension);
+
+    const discardOtherSessionExtensions = (): void => {
+      if (activeSessionId === undefined) return;
+      for (let index = extensionEvents.length - 1; index >= 0; index--) {
+        const params = extensionEvents[index]?.params;
+        if (
+          params &&
+          typeof params === "object" &&
+          typeof (params as Record<string, unknown>).sessionId === "string" &&
+          (params as Record<string, unknown>).sessionId !== activeSessionId
+        ) {
+          extensionEvents.splice(index, 1);
+        }
+      }
     };
 
     try {
@@ -576,7 +597,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
         models = result.models;
         configOptions = result.configOptions;
       }
-      unregisterExtension = client.registerExtensionHandler(handleExtension);
+      discardOtherSessionExtensions();
       models ??= initialized._meta?.modelState;
 
       const requestedModel = providerOptions?.model ?? this.modelId;
@@ -691,6 +712,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
           ?._meta?.reasoningEfforts?.map((item) => item.value);
       return {
         client,
+        releaseClientLease,
         sessionId,
         prompt: mappedPrompt.prompt,
         warnings,
@@ -715,8 +737,12 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       };
     } catch (error) {
       unregisterExtension();
-      if (this.disposeClient || !client.isUsable) await client.dispose();
-      throw error;
+      try {
+        if (this.disposeClient || !client.isUsable) await client.dispose();
+        throw error;
+      } finally {
+        releaseClientLease();
+      }
     }
   }
 }

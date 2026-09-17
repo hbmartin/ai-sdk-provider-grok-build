@@ -91,33 +91,47 @@ function numberField(
 }
 
 function normalizeUsage(source?: Record<string, unknown>) {
-  const inputNoCache = numberField(
+  const input = numberField(
     source,
     "input_tokens",
     "inputTokens",
     "prompt_tokens",
   );
-  const cacheRead = numberField(
+  const grokCacheRead = numberField(
     source,
     "cache_read_input_tokens",
     "cacheReadInputTokens",
-    "cached_tokens",
   );
-  const cacheWrite = numberField(
+  const grokCacheWrite = numberField(
     source,
     "cache_creation_input_tokens",
     "cacheCreationInputTokens",
     "cache_write_input_tokens",
     "cacheWriteInputTokens",
   );
-  const inputComponents = [inputNoCache, cacheRead, cacheWrite];
+  const openAiCacheRead = numberField(source, "cached_tokens");
+  const openAiStyle =
+    openAiCacheRead !== undefined ||
+    numberField(source, "prompt_tokens") !== undefined;
+  const cacheRead = openAiStyle ? openAiCacheRead : grokCacheRead;
+  const cacheWrite = openAiStyle ? undefined : grokCacheWrite;
+  const inputNoCache = openAiStyle
+    ? input !== undefined && cacheRead !== undefined
+      ? input >= cacheRead
+        ? input - cacheRead
+        : undefined
+      : input
+    : input;
+  const inputComponents = [input, grokCacheRead, grokCacheWrite];
   return {
-    inputTotal: inputComponents.some((value) => value !== undefined)
-      ? inputComponents.reduce<number>(
-          (total, value) => total + (value ?? 0),
-          0,
-        )
-      : undefined,
+    inputTotal: openAiStyle
+      ? input
+      : inputComponents.some((value) => value !== undefined)
+        ? inputComponents.reduce<number>(
+            (total, value) => total + (value ?? 0),
+            0,
+          )
+        : undefined,
     inputNoCache,
     cacheRead,
     cacheWrite,
@@ -358,7 +372,6 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
       await ensureGrokCliVersion(command, {
         cwd: settings.cwd,
         env,
-        timeoutMs: settings.timeouts?.requestMs,
         signal: options.abortSignal,
       });
     }
@@ -645,7 +658,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
       args.push("--dangerously-skip-permissions");
     } else {
       if (settings.alwaysApprove) args.push("--always-approve");
-      args.push("--permission-mode", settings.permissionMode ?? "default");
+      args.push("--permission-mode", settings.permissionMode ?? "dontAsk");
     }
     if (settings.sandbox) args.push("--sandbox", settings.sandbox);
     for (const rule of settings.allowRules ?? []) args.push("--allow", rule);

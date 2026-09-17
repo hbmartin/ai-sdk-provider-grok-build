@@ -11,17 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added opt-in `allowPackageBin`, bounded/abortable version checks, headless prompt deadlines, strict filesystem settings, and a Windows Node 22 CI job.
 - Added `maxClients` for pooled agents, with a default of eight, idle LRU eviction, and `POOL_CAPACITY_EXCEEDED` when every client is active.
+- Added low-level, idempotent ACP client leases and an authenticated, opt-in `npm run test:live` smoke test.
 
 ### Changed
 
 - CLI resolution no longer executes packages from `cwd` unless explicitly trusted. This is a security migration for the next minor release. Windows now requires a native executable and rejects `.cmd`, `.bat`, and `npx` launchers.
-- Permission mode is always explicit. Version collection waits for process close, ACP initialization is abort-isolated, queued prompts cancel immediately, session loads serialize with prompts, and pooled teardown remains mandatory.
-- Headless usage now reports no-cache, cache-read, cache-write, and their calculated input total. Optional event compatibility and error-message preservation are more precise.
+- Permission mode is always explicit: headless execution defaults to `dontAsk`, while ACP defaults to `default`. Version collection waits for process close, ACP initialization is abort-isolated, queued prompts cancel immediately, session loads/configuration serialize with prompts, and pooled teardown remains mandatory.
+- Headless usage now handles both component-based Grok/Anthropic accounting and total-inclusive OpenAI accounting without double-counting. Optional event compatibility and error-message preservation are more precise.
 
 ### Fixed
 
 - Prevented per-call reasoning effort from mutating model defaults, replayed session history from leaking into live output, and post-dispatch failures from being retried.
 - Prompt timeouts now cancel or terminate their active work before releasing resources, and missing terminal records/non-zero exits are non-retryable.
+- Pool identity now uses effective process and callback options; active generation leases prevent live clients from being evicted, and `close()` drains rejected detached disposals.
+- Initialization/session extension notifications are captured before session creation and filtered to their owning session, while Windows PATH lookup continues past script shims to native executables.
 
 ## [1.1.0] - 2026-09-16
 

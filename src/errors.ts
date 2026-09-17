@@ -17,6 +17,18 @@ export interface GrokBuildErrorData {
   method?: string;
 }
 
+const STRUCTURED_LAUNCH_ERROR_CODES = new Set([
+  "ENOENT",
+  "GROK_CLI_NOT_FOUND",
+  "GROK_CLI_SPAWN_FAILED",
+  "GROK_CLI_WINDOWS_SCRIPT_UNSUPPORTED",
+  "GROK_CLI_WINDOWS_NPX_UNSUPPORTED",
+  "GROK_CLI_VERSION_CHECK_TIMEOUT",
+  "GROK_CLI_VERSION_CHECK_FAILED",
+  "GROK_CLI_VERSION_UNKNOWN",
+  "UNSUPPORTED_GROK_CLI_VERSION",
+]);
+
 export class GrokCliError extends Error {
   readonly code: string;
   readonly exitCode?: number | null;
@@ -110,11 +122,13 @@ export function mapGrokExecError(
   }
   const cliError = error instanceof GrokCliError ? error : undefined;
   const message = error instanceof Error ? error.message : String(error);
-  if (
-    /login|auth|unauthorized|not\s+(?:logged|signed)|api[_\s-]?key|401/i.test(
-      `${message} ${cliError?.stderr ?? ""}`,
-    )
-  ) {
+  const authenticationFailure =
+    !cliError || !STRUCTURED_LAUNCH_ERROR_CODES.has(cliError.code)
+      ? /\b(?:login|unauthorized|authentication|authenticate|authrequired|authorizationrequired)\b|not\s+(?:logged|signed)(?:\s+in)?|api[_\s-]?key|\b401\b/i.test(
+          `${message} ${cliError?.stderr ?? ""}`,
+        )
+      : false;
+  if (authenticationFailure) {
     return createGrokBuildAuthenticationError(message);
   }
   return new APICallError({
@@ -122,8 +136,7 @@ export function mapGrokExecError(
     url: "grok-build://exec",
     requestBodyValues,
     cause: error,
-    isRetryable:
-      cliError?.code === "GROK_CLI_SPAWN_FAILED" || cliError?.code === "ENOENT",
+    isRetryable: cliError?.code === "GROK_CLI_SPAWN_FAILED",
     data: {
       code: cliError?.code,
       exitCode: cliError?.exitCode,
