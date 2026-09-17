@@ -52,13 +52,15 @@ describe("mapAcpError", () => {
     });
   });
 
-  it("maps mid-prompt exits as retryable and retains stderr", () => {
+  it("maps mid-prompt exits as non-retryable and retains stderr", () => {
     const mapped = mapAcpError(
       new AcpProcessExitError(9, null, { stderr: "agent crashed\n" }),
+      undefined,
+      { postDispatch: true },
     );
     expect(mapped).toBeInstanceOf(APICallError);
     expect(mapped).toMatchObject({
-      isRetryable: true,
+      isRetryable: false,
       data: { code: "PROCESS_EXIT", exitCode: 9, stderr: "agent crashed\n" },
     });
   });

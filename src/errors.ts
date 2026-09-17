@@ -48,6 +48,7 @@ export function createGrokBuildAuthenticationError(
 export function mapAcpError(
   error: unknown,
   requestBodyValues?: unknown,
+  options: { postDispatch?: boolean } = {},
 ): Error {
   if (AISDKError.isInstance(error)) {
     return error;
@@ -78,9 +79,10 @@ export function mapAcpError(
     method: error instanceof AcpJsonRpcError ? error.method : undefined,
   };
   const retryable =
-    error instanceof AcpTimeoutError ||
-    error instanceof AcpProcessExitError ||
-    (error instanceof AcpJsonRpcError && error.rpcCode <= -32000);
+    !options.postDispatch &&
+    (error instanceof AcpTimeoutError ||
+      error instanceof AcpProcessExitError ||
+      (error instanceof AcpJsonRpcError && error.rpcCode <= -32000));
 
   return new APICallError({
     message:
@@ -109,7 +111,7 @@ export function mapGrokExecError(
   const cliError = error instanceof GrokCliError ? error : undefined;
   const message = error instanceof Error ? error.message : String(error);
   if (
-    /login|auth|unauthorized|not\s+logged|api[_\s-]?key|401/i.test(
+    /login|auth|unauthorized|not\s+(?:logged|signed)|api[_\s-]?key|401/i.test(
       `${message} ${cliError?.stderr ?? ""}`,
     )
   ) {
@@ -121,8 +123,7 @@ export function mapGrokExecError(
     requestBodyValues,
     cause: error,
     isRetryable:
-      cliError?.code === "GROK_CLI_SPAWN_FAILED" ||
-      cliError?.code === "GROK_CLI_PROCESS_EXIT",
+      cliError?.code === "GROK_CLI_SPAWN_FAILED" || cliError?.code === "ENOENT",
     data: {
       code: cliError?.code,
       exitCode: cliError?.exitCode,

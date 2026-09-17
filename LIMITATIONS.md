@@ -14,7 +14,7 @@ Tool side effects already started by Grok cannot be rolled back when a call is c
 
 ACP permission requests need an immediate JSON-RPC answer, unlike AI SDK's deferred approval flow. The provider invokes `onPermissionRequest` when supplied. Without it, requests fail closed; only explicit `alwaysApprove`, `bypassPermissions`, or dangerous bypass can select an allow option automatically.
 
-`grokExec` defaults to `dontAsk`. `dangerouslySkipPermissions` bypasses ordinary approval and sandbox protection and should be used only in an isolated environment. Permission behavior remains a Grok runtime boundary, so also constrain `cwd`, sandbox, tool lists, environment, and allow/deny rules.
+The provider always passes a permission mode explicitly, including `default`. `dangerouslySkipPermissions` bypasses ordinary approval and sandbox protection and should be used only in an isolated environment. Permission behavior remains a Grok runtime boundary, so also constrain `cwd`, sandbox, tool lists, environment, and allow/deny rules.
 
 ## Structured output
 
@@ -42,10 +42,12 @@ Invalid/expired IDs and cross-directory behavior are controlled by Grok and surf
 
 ## Usage
 
-The provider maps total input, cache-read, total output, and reasoning tokens when present. It leaves no-cache input, cache-write input, and independent text-output counts undefined unless Grok reports them directly. Headless terminal `end` usage is authoritative; earlier `usage` records are diagnostic raw events.
+ACP maps Grok's total input, cache-read, total output, and reasoning tokens when present, while leaving no-cache and cache-write input undefined. Headless maps `input_tokens` to no-cache input, cache reads and cache creation to their own fields, and calculates total input from those components. Independent text-output counts remain undefined unless Grok reports them directly. Headless terminal `end` usage is authoritative; earlier `usage` records are diagnostic raw events.
 
 ## Protocol drift
 
 The ACP client requires protocol version 1. Unknown benign ACP/headless events are redacted, emitted as raw data, and warn once per kind. Malformed required events or unknown records that can affect completion, usage, permission decisions, or tool correlation fail rather than guessing.
 
 The provider is Node-only, ESM-only, and requires Grok CLI `>=1.0.0`. It does not implement embeddings, image generation, transcription, speech, reranking, provider files, or provider skills.
+
+Windows requires a native Grok executable through `PATH` or `executablePath`; `.cmd`/`.bat` launchers and the `npx` fallback are intentionally unsupported. Package-bin discovery rooted at `cwd` is disabled unless `allowPackageBin: true` explicitly trusts that directory.

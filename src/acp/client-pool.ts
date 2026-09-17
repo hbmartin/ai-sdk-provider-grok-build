@@ -26,9 +26,22 @@ function sortedEnvironment(env: NodeJS.ProcessEnv | undefined) {
 
 /** A provider-local pool keyed only by options that affect process behavior. */
 export class AcpClientPool {
-  private readonly clients = new Map<string, AcpClient>();
+  private readonly clients = new Map<
+    string,
+    { client: AcpClient; lastUsed: number }
+  >();
+  private readonly maxClients: number;
+  private usageClock = 0;
   private closing = false;
   private closePromise?: Promise<void>;
+
+  constructor(options: { maxClients?: number } = {}) {
+    const maxClients = options.maxClients ?? 8;
+    if (!Number.isInteger(maxClients) || maxClients <= 0) {
+      throw new TypeError("maxClients must be a positive integer.");
+    }
+    this.maxClients = maxClients;
+  }
 
   acquire(options: AcpClientOptions): AcpClient {
     if (this.closing) {
@@ -54,20 +67,44 @@ export class AcpClientPool {
       spawn: identity(options.spawn),
     });
     const existing = this.clients.get(key);
-    if (existing?.isUsable) return existing;
+    if (existing?.client.isUsable) {
+      existing.lastUsed = ++this.usageClock;
+      return existing.client;
+    }
     if (existing) {
       this.clients.delete(key);
-      void existing.dispose();
+      void existing.client.dispose();
+    }
+    for (const [staleKey, entry] of this.clients) {
+      if (!entry.client.isUsable) {
+        this.clients.delete(staleKey);
+        void entry.client.dispose();
+      }
+    }
+    if (this.clients.size >= this.maxClients) {
+      const idle = [...this.clients.entries()]
+        .filter(([, entry]) => entry.client.isIdle)
+        .sort(([, left], [, right]) => left.lastUsed - right.lastUsed)[0];
+      if (!idle) {
+        throw new AcpError(
+          `The Grok Agent client pool reached its ${String(this.maxClients)}-client capacity and all clients are active.`,
+          { code: "POOL_CAPACITY_EXCEEDED" },
+        );
+      }
+      this.clients.delete(idle[0]);
+      void idle[1].client.dispose();
     }
     const client = new AcpClient(options);
-    this.clients.set(key, client);
+    this.clients.set(key, { client, lastUsed: ++this.usageClock });
     return client;
   }
 
   async close(): Promise<void> {
     this.closing = true;
     this.closePromise ??= Promise.allSettled(
-      [...this.clients.values()].map(async (client) => await client.dispose()),
+      [...this.clients.values()].map(
+        async ({ client }) => await client.dispose(),
+      ),
     ).then(() => {
       this.clients.clear();
     });

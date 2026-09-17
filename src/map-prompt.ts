@@ -106,7 +106,7 @@ async function mapFilePart(
     warnings.push(
       unsupported(
         `${topLevelType} input`,
-        `Grok CLI does not accept ${topLevelType} content through this provider; the file was omitted.`,
+        `This provider does not accept ${topLevelType} content through this input mapping; the file was omitted.`,
       ),
     );
     return undefined;

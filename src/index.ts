@@ -81,6 +81,7 @@ export {
   ensureGrokCliVersion,
   resolveGrokCommand,
   type GrokCommandSource,
+  type GrokVersionCheckOptions,
   type ResolvedGrokCommand,
   type ResolveGrokCommandOptions,
 } from "./grok-cli.js";

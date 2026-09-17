@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   grokBuildProviderOptionsSchema,
+  grokBuildSettingsSchema,
   grokExecSettingsSchema,
   type GrokBuildProviderOptions,
 } from "./settings.js";
@@ -113,5 +114,35 @@ describe("Grok 1.x enum and session validation", () => {
     { id: "invalid", continue: true },
   ])("rejects invalid session controls %#", (session) => {
     expect(grokExecSettingsSchema.safeParse({ session }).success).toBe(false);
+  });
+
+  it("strictly validates filesystem capability fields", () => {
+    expect(
+      grokBuildSettingsSchema.safeParse({
+        fileSystem: {
+          readTextFile: true,
+          writeTextFile: () => ({ content: "ok" }),
+        },
+      }).success,
+    ).toBe(true);
+    for (const fileSystem of [
+      [],
+      { readTextFile: "yes" },
+      { writeTextFile: 1 },
+      { unknown: true },
+    ]) {
+      expect(grokBuildSettingsSchema.safeParse({ fileSystem }).success).toBe(
+        false,
+      );
+    }
+  });
+
+  it("accepts the explicit package-bin trust option", () => {
+    expect(
+      grokBuildSettingsSchema.safeParse({ allowPackageBin: true }).success,
+    ).toBe(true);
+    expect(
+      grokExecSettingsSchema.safeParse({ allowPackageBin: false }).success,
+    ).toBe(true);
   });
 });

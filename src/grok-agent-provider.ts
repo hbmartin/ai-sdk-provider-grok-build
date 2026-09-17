@@ -23,13 +23,14 @@ export interface GrokAgentProvider extends ProviderV4 {
 
 export interface CreateGrokAgentOptions {
   defaultSettings?: GrokAgentSettings;
+  maxClients?: number;
 }
 
 export function createGrokAgent(
   options: CreateGrokAgentOptions = {},
 ): GrokAgentProvider {
   const defaults = validateGrokBuildSettings(options.defaultSettings ?? {});
-  const pool = new AcpClientPool();
+  const pool = new AcpClientPool({ maxClients: options.maxClients });
 
   const createModel = (
     modelId = defaults.defaultModel ?? "default",

@@ -5,7 +5,7 @@ import type {
   LanguageModelV4CallOptions,
   LanguageModelV4StreamPart,
 } from "@ai-sdk/provider";
-import { APICallError } from "@ai-sdk/provider";
+import { APICallError, LoadAPIKeyError } from "@ai-sdk/provider";
 import { describe, expect, it, vi } from "vitest";
 import {
   GrokExecLanguageModel,
@@ -131,6 +131,7 @@ const textToolFixture = [
     usage: {
       input_tokens: 10,
       cache_read_input_tokens: 4,
+      cache_creation_input_tokens: 2,
       output_tokens: 3,
       reasoning_tokens: 2,
     },
@@ -184,7 +185,12 @@ describe("GrokExecLanguageModel", () => {
       ]),
     );
     expect(result.usage).toMatchObject({
-      inputTokens: { total: 10, noCache: undefined, cacheRead: 4 },
+      inputTokens: {
+        total: 16,
+        noCache: 10,
+        cacheRead: 4,
+        cacheWrite: 2,
+      },
       outputTokens: { total: 3, reasoning: 2 },
     });
     expect(result.finishReason).toEqual({ unified: "stop", raw: "EndTurn" });
@@ -300,6 +306,49 @@ describe("GrokExecLanguageModel", () => {
     expect(args).toContain("--dangerously-skip-permissions");
     expect(args).not.toContain("--always-approve");
     expect(args).not.toContain("--permission-mode");
+  });
+
+  it("always passes the default permission mode", async () => {
+    const { model, args } = fixtureModel(`${textToolFixture}\n`);
+    await model.doGenerate(callOptions());
+    const index = args.indexOf("--permission-mode");
+    expect(args[index + 1]).toBe("default");
+  });
+
+  it("keeps sequential and concurrent reasoning effort overrides call-local", async () => {
+    const calls: string[][] = [];
+    const spawn: ExecSpawnFactory = (_command, args) => {
+      calls.push([...args]);
+      const child = new FixtureExecChild();
+      queueMicrotask(() => {
+        child.writeChunks(`${textToolFixture}\n`);
+        child.finish();
+      });
+      return child;
+    };
+    const model = new GrokExecLanguageModel({
+      id: "grok-4.6",
+      settings: {
+        executablePath: "/fake/grok",
+        reasoningEffort: "medium",
+      },
+      spawn,
+    });
+    await model.doGenerate(
+      callOptions("high", {
+        providerOptions: { "grok-build": { reasoningEffort: "high" } },
+      }),
+    );
+    await model.doGenerate(callOptions("default"));
+    await Promise.all([
+      model.doGenerate(callOptions("low", { reasoning: "low" })),
+      model.doGenerate(callOptions("xhigh", { reasoning: "xhigh" })),
+    ]);
+    const efforts = calls.map(
+      (args) => args[args.indexOf("--reasoning-effort") + 1],
+    );
+    expect(efforts.slice(0, 2)).toEqual(["high", "medium"]);
+    expect(efforts.slice(2).sort()).toEqual(["low", "xhigh"]);
   });
 
   it.each([
@@ -428,6 +477,24 @@ describe("GrokExecLanguageModel", () => {
     ).toHaveLength(1);
   });
 
+  it("preserves headless error messages and maps authentication failures", async () => {
+    const generic = fixtureModel(
+      `${JSON.stringify({ type: "error", message: "tool service unavailable" })}\n`,
+    );
+    await expect(generic.model.doGenerate(callOptions())).rejects.toMatchObject(
+      {
+        message: "tool service unavailable",
+        isRetryable: false,
+      },
+    );
+    const auth = fixtureModel(
+      `${JSON.stringify({ type: "error", message: "Not signed in" })}\n`,
+    );
+    await expect(auth.model.doGenerate(callOptions())).rejects.toBeInstanceOf(
+      LoadAPIKeyError,
+    );
+  });
+
   it("maps the sanitized cancelled terminal fixture without inventing success", async () => {
     const { model } = fixtureModel(headlessFixture("cancelled.jsonl"));
     const result = await model.doGenerate(callOptions());
@@ -482,6 +549,29 @@ describe("GrokExecLanguageModel", () => {
     await vi.waitFor(() => expect(child.kills).toContain("SIGTERM"));
   });
 
+  it("enforces prompt timeout with TERM to KILL escalation", async () => {
+    class StubbornExecChild extends FixtureExecChild {
+      override kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
+        this.kills.push(signal);
+        return true;
+      }
+    }
+    const child = new StubbornExecChild();
+    const model = new GrokExecLanguageModel({
+      id: "grok-4.6",
+      settings: {
+        executablePath: "/fake/grok",
+        timeouts: { promptMs: 5, terminateGraceMs: 1, killGraceMs: 1 },
+      },
+      spawn: () => child,
+    });
+    await expect(model.doGenerate(callOptions("wait"))).rejects.toMatchObject({
+      isRetryable: false,
+      data: expect.objectContaining({ code: "GROK_CLI_PROMPT_TIMEOUT" }),
+    });
+    expect(child.kills).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
   it("keeps concurrent request metadata isolated on one model instance", async () => {
     let call = 0;
     const children: FixtureExecChild[] = [];
@@ -534,6 +624,7 @@ describe("GrokExecLanguageModel", () => {
     const promise = model.doGenerate(callOptions());
     await expect(promise).rejects.toBeInstanceOf(APICallError);
     await expect(promise).rejects.toMatchObject({
+      isRetryable: false,
       data: expect.objectContaining({ code: "GROK_CLI_PROCESS_EXIT" }),
     });
   });

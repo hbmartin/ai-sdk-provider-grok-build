@@ -115,6 +115,54 @@ describe("HeadlessEventNormalizer strictness", () => {
     expect(() => normalizer.finish()).toThrow("before tool call 'call'");
   });
 
+  it("treats status-less tool updates as progress and still requires a final update", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    normalizer.normalize({
+      type: "tool_call",
+      id: "call",
+      name: "tool",
+      input: {},
+    });
+    expect(
+      normalizer.normalize({
+        type: "tool_call_update",
+        id: "call",
+        output: { progress: 50 },
+      }),
+    ).toHaveLength(1);
+    expect(() => normalizer.finish()).toThrow("before tool call 'call'");
+    normalizer.normalize({
+      type: "tool_call_update",
+      id: "call",
+      status: "completed",
+    });
+    expect(normalizer.finish()).toEqual([]);
+  });
+
+  it("preserves unrelated and auto-compact event names as optional", () => {
+    const normalizer = new HeadlessEventNormalizer();
+    for (const type of [
+      "auto_compact_completed",
+      "max_turns_reached",
+      "weekend_notice",
+    ]) {
+      expect(normalizer.normalize({ type })).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: "compatibility-warning" }),
+        ]),
+      );
+    }
+  });
+
+  it("surfaces explicit error event messages", () => {
+    expect(() =>
+      new HeadlessEventNormalizer().normalize({
+        type: "error",
+        message: "Not signed in",
+      }),
+    ).toThrow("Not signed in");
+  });
+
   it("recognizes only valid terminal events", () => {
     expect(
       isHeadlessTerminalEvent({ type: "end", stopReason: "EndTurn" }),

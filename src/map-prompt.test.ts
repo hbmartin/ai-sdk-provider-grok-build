@@ -2,6 +2,7 @@ import type { LanguageModelV4CallOptions } from "@ai-sdk/provider";
 import { describe, expect, it } from "vitest";
 import {
   mapGrokBuildCallWarnings,
+  mapGrokBuildPrompt,
   mapGrokExecCallWarnings,
   mapGrokExecPrompt,
 } from "./map-prompt.js";
@@ -57,6 +58,33 @@ describe("mapGrokBuildCallWarnings", () => {
     expect(
       warningFeatures({ headers: { "user-agent": "example/1.0 ai/7.0.16" } }),
     ).toContain("headers");
+  });
+
+  it("uses transport-neutral file-input warnings", async () => {
+    const mapped = await mapGrokBuildPrompt([
+      {
+        role: "user",
+        content: [
+          {
+            type: "file",
+            mediaType: "image/png",
+            data: { type: "data", data: "aW1hZ2U=" },
+          },
+        ],
+      },
+    ]);
+    expect(mapped.warnings).toContainEqual(
+      expect.objectContaining({
+        feature: "image input",
+        details: expect.stringContaining("This provider"),
+      }),
+    );
+    const warning = mapped.warnings.find(
+      (item) => "feature" in item && item.feature === "image input",
+    );
+    expect(
+      warning && "details" in warning ? warning.details : "",
+    ).not.toContain("CLI");
   });
 });
 

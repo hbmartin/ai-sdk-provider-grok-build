@@ -21,10 +21,10 @@ Prompts are intentionally small. Examples that invoke tools can modify the selec
 | `exec-session-resume.ts`    | Headless resume/fork session flags           |
 | `exec-flags.ts`             | Sandbox, tools, rules, and permission flags  |
 | `exec-cancellation.ts`      | Headless abort and child cleanup             |
-| `binary-resolution.ts`      | Explicit binary and opt-in `npx` fallback    |
+| `binary-resolution.ts`      | Explicit, trusted-package, and `npx` paths   |
 | `abort-signal.ts`           | ACP cancellation                             |
 | `provider-options.ts`       | Strict `"grok-build"` call options           |
 | `usage-and-cost.ts`         | Usage and provider metadata                  |
 | `error-handling.ts`         | Typed provider/CLI errors                    |
 
-`grokExec` defaults to `permissionMode: "dontAsk"`. The examples enable broader permissions only where their prompt needs them. `grokAgent` examples always use `try/finally` so the provider pool is closed.
+Every transport passes `permissionMode` explicitly. The examples enable broader permissions only where their prompt needs them. `grokAgent` examples always use `try/finally` so the provider pool is closed.

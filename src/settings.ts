@@ -33,6 +33,7 @@ export interface GrokBuildTimeouts {
 
 export interface GrokProcessSettings {
   executablePath?: string;
+  allowPackageBin?: boolean;
   allowNpx?: boolean;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -199,6 +200,7 @@ const timeoutsSchema = z
 
 const processSettingsShape = {
   executablePath: z.string().min(1).optional(),
+  allowPackageBin: z.boolean().optional(),
   allowNpx: z.boolean().optional(),
   cwd: z.string().min(1).optional(),
   env: z.record(z.string(), z.string().optional()).optional(),
@@ -225,9 +227,25 @@ export const grokBuildSettingsSchema: z.ZodType<GrokBuildSettings> = z
       .custom<PermissionHandler>((value) => typeof value === "function")
       .optional(),
     fileSystem: z
-      .custom<AcpFileSystemSettings>(
-        (value) => value !== null && typeof value === "object",
-      )
+      .object({
+        readTextFile: z
+          .union([
+            z.boolean(),
+            z.custom<NonNullable<AcpFileSystemSettings["readTextFile"]>>(
+              (value) => typeof value === "function",
+            ),
+          ])
+          .optional(),
+        writeTextFile: z
+          .union([
+            z.boolean(),
+            z.custom<NonNullable<AcpFileSystemSettings["writeTextFile"]>>(
+              (value) => typeof value === "function",
+            ),
+          ])
+          .optional(),
+      })
+      .strict()
       .optional(),
   })
   .strict();

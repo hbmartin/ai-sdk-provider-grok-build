@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AcpProtocolError } from "./acp/errors.js";
+import { GrokCliError } from "./errors.js";
 import type { JsonValue } from "./acp/protocol.js";
 import type { NormalizedEvent } from "./normalized-events.js";
 import { redactSensitiveData } from "./redact.js";
@@ -80,6 +81,12 @@ export class HeadlessEventNormalizer {
       );
       return events;
     }
+    if (type === "error") {
+      const message = requiredString(value, type, "message", "error");
+      throw new GrokCliError(message, {
+        code: "GROK_CLI_HEADLESS_ERROR",
+      });
+    }
     if (type === "tool_call") {
       const id = requiredString(
         value,
@@ -123,7 +130,8 @@ export class HeadlessEventNormalizer {
           { data: raw },
         );
       }
-      const status = requiredString(value, type, "status");
+      const status = stringField(value, "status");
+      if (status === undefined) return events;
       if (!["pending", "in_progress", "completed", "failed"].includes(status)) {
         throw new AcpProtocolError(
           `Unknown Grok tool status '${status}' affects completion.`,
@@ -158,7 +166,8 @@ export class HeadlessEventNormalizer {
       return events;
     }
     if (
-      /(?:tool|complete|completion|finish|permission|usage|end)/i.test(type)
+      ["complete", "completion", "finish"].includes(type) ||
+      /^(?:tool|permission)_/i.test(type)
     ) {
       throw new AcpProtocolError(
         `Unknown Grok headless event '${type}' may affect completion, usage, permissions, or tool correlation.`,

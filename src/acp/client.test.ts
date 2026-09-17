@@ -500,6 +500,169 @@ describe("AcpClient fixture replay", () => {
     await client.dispose();
   });
 
+  it("isolates an aborted caller from the shared initialization handshake", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "initialize",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const controller = new AbortController();
+    const first = client.initialize(controller.signal);
+    const second = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests.find(
+      (message) => "method" in message && message.method === "initialize",
+    ) as JsonRpcRequest;
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    const result = readFixture("text-only.jsonl").find(
+      (row) =>
+        row.dir === "in" &&
+        isRecord(row.msg) &&
+        "result" in row.msg &&
+        isRecord(row.msg.result) &&
+        row.msg.result.protocolVersion === 1,
+    );
+    expect(result).toBeDefined();
+    child.send({ ...(result?.msg as object), id: request.id });
+    await expect(second).resolves.toMatchObject({ protocolVersion: 1 });
+    expect(child.killSignals).toEqual([]);
+    await client.dispose();
+  });
+
+  it("rejects an aborted queued prompt immediately while retaining queue order", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const session = await client.newSession({
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    const params = (text: string) => ({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text" as const, text }],
+    });
+    const first = client.prompt(params("first"));
+    const controller = new AbortController();
+    const second = client.prompt(params("second"), {
+      signal: controller.signal,
+    });
+    const third = client.prompt(params("third"));
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await expect(second).rejects.toMatchObject({ name: "AbortError" });
+    let promptRequests = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    expect(promptRequests).toHaveLength(1);
+    child.send({
+      jsonrpc: "2.0",
+      id: promptRequests[0]?.id,
+      result: { stopReason: "end_turn" },
+    });
+    await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+    await new Promise((resolve) => setImmediate(resolve));
+    promptRequests = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    expect(promptRequests).toHaveLength(2);
+    child.send({
+      jsonrpc: "2.0",
+      id: promptRequests[1]?.id,
+      result: { stopReason: "end_turn" },
+    });
+    await expect(third).resolves.toMatchObject({ stopReason: "end_turn" });
+    await client.dispose();
+  });
+
+  it("sends session/cancel before releasing a timed-out prompt", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const session = await client.newSession({
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    await expect(
+      client.prompt(
+        {
+          sessionId: session.sessionId,
+          prompt: [{ type: "text", text: "wait" }],
+        },
+        { timeoutMs: 5 },
+      ),
+    ).rejects.toMatchObject({ name: "AcpTimeoutError" });
+    expect(child.requests).toContainEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: session.sessionId },
+    });
+    await client.dispose();
+  });
+
+  it("serializes session/load behind a prompt for the same session", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    const prompt = client.prompt({
+      sessionId: "existing-session",
+      prompt: [{ type: "text", text: "wait" }],
+    });
+    const load = client.loadSession({
+      sessionId: "existing-session",
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(
+      child.requests.some(
+        (message) => "method" in message && message.method === "session/load",
+      ),
+    ).toBe(false);
+    const promptRequest = child.requests.find(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: promptRequest.id,
+      result: { stopReason: "end_turn" },
+    });
+    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
+    await expect(load).resolves.toBeNull();
+    await client.dispose();
+  });
+
+  it("allows prompts for different sessions to run concurrently", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    const prompts = ["one", "two"].map((sessionId) =>
+      client.prompt({
+        sessionId,
+        prompt: [{ type: "text", text: sessionId }],
+      }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const requests = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    expect(requests).toHaveLength(2);
+    for (const request of requests) {
+      child.send({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { stopReason: "end_turn" },
+      });
+    }
+    await expect(Promise.all(prompts)).resolves.toHaveLength(2);
+    await client.dispose();
+  });
+
   it("capability-gates and sends the documented session/load request", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"));
     const client = new AcpClient({ authMethod: false, spawn: () => child });

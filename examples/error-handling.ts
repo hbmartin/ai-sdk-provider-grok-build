@@ -28,7 +28,9 @@ async function main(): Promise<void> {
     );
   }
 
-  console.log("Grok rejected the unavailable model before selection.");
+  console.log(
+    "Grok did not select the unavailable model and retained its advertised current model.",
+  );
   console.log("Expected model-selection warnings:", modelWarnings);
 }
 

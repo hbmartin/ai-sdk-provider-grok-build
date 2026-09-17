@@ -109,6 +109,32 @@ function configChoiceValues(option: AcpConfigOption | undefined): string[] {
   return option?.options?.map((choice) => choice.value) ?? [];
 }
 
+export function buildAcpCommandArgs(
+  prefixArgs: readonly string[],
+  options: {
+    permissionMode: string;
+    dangerouslySkipPermissions: boolean;
+    alwaysApprove: boolean;
+    xaiApiBaseUrl?: string;
+  },
+): string[] {
+  return [
+    ...prefixArgs,
+    "--no-auto-update",
+    "--permission-mode",
+    options.permissionMode,
+    ...(options.dangerouslySkipPermissions
+      ? ["--dangerously-skip-permissions"]
+      : []),
+    "agent",
+    ...(options.alwaysApprove ? ["--always-approve"] : []),
+    ...(options.xaiApiBaseUrl
+      ? ["--xai-api-base-url", options.xaiApiBaseUrl]
+      : []),
+    "stdio",
+  ];
+}
+
 function sessionResultModels(
   result: AcpSessionResult | null | Record<string, never>,
 ): AcpModelState | undefined {
@@ -249,7 +275,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
         message: "Grok ACP stream ended without a terminal finish record.",
         url: "grok-build://acp",
         requestBodyValues: undefined,
-        isRetryable: true,
+        isRetryable: false,
       });
     }
 
@@ -333,7 +359,13 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
             emitter.close();
           })
           .catch((error: unknown) => {
-            emitter.error(mapAcpError(error, { modelId: this.modelId }));
+            emitter.error(
+              mapAcpError(
+                error,
+                { modelId: this.modelId },
+                { postDispatch: true },
+              ),
+            );
           })
           .finally(async () => {
             options.abortSignal?.removeEventListener("abort", forwardAbort);
@@ -422,6 +454,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
     const resolvedCommand = this.validateCli
       ? await resolveGrokCommand({
           executablePath: this.settings.executablePath,
+          allowPackageBin: this.settings.allowPackageBin,
           allowNpx: this.settings.allowNpx,
           cwd: this.settings.cwd,
           env,
@@ -431,6 +464,8 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       await ensureGrokCliVersion(resolvedCommand, {
         cwd: this.settings.cwd,
         env,
+        timeoutMs: this.settings.timeouts?.requestMs,
+        signal,
       });
     }
     const permissionMode =
@@ -445,23 +480,15 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
     const client = this.clientFactory({
       executable: resolvedCommand?.command ?? this.settings.executablePath,
       args: resolvedCommand
-        ? [
-            ...resolvedCommand.prefixArgs,
-            "--no-auto-update",
-            ...(permissionMode !== "default"
-              ? ["--permission-mode", permissionMode]
-              : []),
-            ...(this.settings.dangerouslySkipPermissions ||
-            providerOptions?.dangerouslySkipPermissions
-              ? ["--dangerously-skip-permissions"]
-              : []),
-            "agent",
-            ...(alwaysApprove ? ["--always-approve"] : []),
-            ...(this.settings.xaiApiBaseUrl
-              ? ["--xai-api-base-url", this.settings.xaiApiBaseUrl]
-              : []),
-            "stdio",
-          ]
+        ? buildAcpCommandArgs(resolvedCommand.prefixArgs, {
+            permissionMode,
+            dangerouslySkipPermissions: Boolean(
+              this.settings.dangerouslySkipPermissions ||
+              providerOptions?.dangerouslySkipPermissions,
+            ),
+            alwaysApprove: Boolean(alwaysApprove),
+            xaiApiBaseUrl: this.settings.xaiApiBaseUrl,
+          })
         : undefined,
       cwd: this.settings.cwd,
       env,
@@ -479,12 +506,20 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       | ((event: AcpExtensionNotification) => void)
       | undefined;
     let activeSessionId: string | undefined;
-    const unregisterExtension = client.registerExtensionHandler((event) => {
+    let unregisterExtension = (): void => undefined;
+    const handleExtension = (event: AcpExtensionNotification): void => {
       if (!includeRawChunks && !includeExtensionEvents) return;
       const params =
         event.params && typeof event.params === "object"
           ? (event.params as Record<string, unknown>)
           : undefined;
+      const meta =
+        params?._meta &&
+        typeof params._meta === "object" &&
+        !Array.isArray(params._meta)
+          ? (params._meta as Record<string, unknown>)
+          : undefined;
+      if (meta?.isReplay === true) return;
       if (
         activeSessionId !== undefined &&
         typeof params?.sessionId === "string" &&
@@ -494,7 +529,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
       }
       if (extensionConsumer) extensionConsumer(event);
       else extensionEvents.push(event);
-    });
+    };
 
     try {
       const initialized = await client.initialize(signal);
@@ -541,6 +576,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
         models = result.models;
         configOptions = result.configOptions;
       }
+      unregisterExtension = client.registerExtensionHandler(handleExtension);
       models ??= initialized._meta?.modelState;
 
       const requestedModel = providerOptions?.model ?? this.modelId;

@@ -17,7 +17,10 @@ import type {
   JsonRpcRequest,
   JsonRpcResponse,
 } from "./acp/protocol.js";
-import { GrokBuildLanguageModel } from "./grok-build-language-model.js";
+import {
+  buildAcpCommandArgs,
+  GrokBuildLanguageModel,
+} from "./grok-build-language-model.js";
 
 interface FixtureRow {
   dir: "in" | "out" | "stderr";
@@ -114,7 +117,11 @@ class FixtureChild extends EventEmitter implements AcpChildProcess {
       this.send({ jsonrpc: "2.0", id: requestId, result: {} });
       return;
     }
-    if (message.method === "session/load" && requestId !== undefined) {
+    if (
+      message.method === "session/load" &&
+      requestId !== undefined &&
+      !this.groups.has("session/load")
+    ) {
       this.send({ jsonrpc: "2.0", id: requestId, result: null });
       return;
     }
@@ -179,6 +186,21 @@ async function collect(
 }
 
 describe("GrokBuildLanguageModel", () => {
+  it("passes the default permission mode explicitly in ACP argv", () => {
+    expect(
+      buildAcpCommandArgs([], {
+        permissionMode: "default",
+        dangerouslySkipPermissions: false,
+        alwaysApprove: false,
+      }),
+    ).toEqual([
+      "--no-auto-update",
+      "--permission-mode",
+      "default",
+      "agent",
+      "stdio",
+    ]);
+  });
   it("maps the captured ACP tool lifecycle into a complete V4 stream", async () => {
     const { model } = fixtureModel("tool-use.jsonl", true);
     const result = await model.doStream(promptOptions("inspect"));
@@ -606,6 +628,44 @@ describe("GrokBuildLanguageModel", () => {
         }),
       ]),
     );
+  });
+
+  it("quarantines replay extension events emitted by session/load", async () => {
+    const { model, child } = fixtureModel("text-only.jsonl", true, [
+      "session/load",
+    ]);
+    const pending = model.doStream(
+      promptOptions("continue", {
+        providerOptions: {
+          "grok-build": { session: { id: "existing-session" } },
+        },
+      }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const load = child.requests.find(
+      (message) => "method" in message && message.method === "session/load",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      method: "_x.ai/session/update",
+      params: {
+        sessionId: "existing-session",
+        update: { sessionUpdate: "agent_message_chunk", content: "old" },
+        _meta: { isReplay: true },
+      },
+    });
+    child.send({ jsonrpc: "2.0", id: load.id, result: null });
+    const parts = await collect((await pending).stream);
+    expect(
+      parts.some(
+        (part) =>
+          part.type === "raw" &&
+          isRecord(part.rawValue) &&
+          isRecord(part.rawValue.params) &&
+          isRecord(part.rawValue.params._meta) &&
+          part.rawValue.params._meta.isReplay === true,
+      ),
+    ).toBe(false);
   });
 
   it("warns when a requested model is absent from the advertised catalog", async () => {

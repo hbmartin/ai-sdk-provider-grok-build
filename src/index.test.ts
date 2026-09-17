@@ -8,9 +8,13 @@ import {
 
 describe("package entry point", () => {
   it("exports the synchronized version and all three factories", () => {
-    expect(VERSION).toBe("1.1.0");
+    const manifest = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+    expect(VERSION).toBe(manifest.version);
     expect(createGrokBuild).toBeTypeOf("function");
     expect(createGrokAgent).toBeTypeOf("function");
     expect(createGrokExec).toBeTypeOf("function");
   });
 });
+import { readFileSync } from "node:fs";

@@ -91,19 +91,36 @@ function numberField(
 }
 
 function normalizeUsage(source?: Record<string, unknown>) {
+  const inputNoCache = numberField(
+    source,
+    "input_tokens",
+    "inputTokens",
+    "prompt_tokens",
+  );
+  const cacheRead = numberField(
+    source,
+    "cache_read_input_tokens",
+    "cacheReadInputTokens",
+    "cached_tokens",
+  );
+  const cacheWrite = numberField(
+    source,
+    "cache_creation_input_tokens",
+    "cacheCreationInputTokens",
+    "cache_write_input_tokens",
+    "cacheWriteInputTokens",
+  );
+  const inputComponents = [inputNoCache, cacheRead, cacheWrite];
   return {
-    inputTotal: numberField(
-      source,
-      "input_tokens",
-      "inputTokens",
-      "prompt_tokens",
-    ),
-    cacheRead: numberField(
-      source,
-      "cache_read_input_tokens",
-      "cacheReadInputTokens",
-      "cached_tokens",
-    ),
+    inputTotal: inputComponents.some((value) => value !== undefined)
+      ? inputComponents.reduce<number>(
+          (total, value) => total + (value ?? 0),
+          0,
+        )
+      : undefined,
+    inputNoCache,
+    cacheRead,
+    cacheWrite,
     outputTotal: numberField(
       source,
       "output_tokens",
@@ -135,7 +152,7 @@ function mergeProviderOptions(
   settings: GrokExecSettings,
   options: GrokExecProviderOptions | undefined,
 ): GrokExecSettings {
-  return options ? { ...settings, ...options } : settings;
+  return { ...settings, ...options };
 }
 
 function requestedEffort(
@@ -249,7 +266,7 @@ function collectGeneratedResult(
         message: "Grok CLI stream ended without a terminal finish record.",
         url: "grok-build://exec",
         requestBodyValues: undefined,
-        isRetryable: true,
+        isRetryable: false,
       });
     }
     return {
@@ -332,12 +349,18 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
     };
     const command = await resolveGrokCommand({
       executablePath: settings.executablePath,
+      allowPackageBin: settings.allowPackageBin,
       allowNpx: settings.allowNpx,
       cwd: settings.cwd,
       env,
     });
     if (!this.skipCliValidation) {
-      await ensureGrokCliVersion(command, { cwd: settings.cwd, env });
+      await ensureGrokCliVersion(command, {
+        cwd: settings.cwd,
+        env,
+        timeoutMs: settings.timeouts?.requestMs,
+        signal: options.abortSignal,
+      });
     }
 
     const temporaryDirectory = await fs.mkdtemp(join(tmpdir(), "grok-exec-"));
@@ -417,6 +440,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
         let structuredBytes = 0;
         const structuredDecoder = new StringDecoder("utf8");
         let terminal: HeadlessTerminalEvent | undefined;
+        let promptTimer: ReturnType<typeof setTimeout> | undefined;
         const normalizer = new HeadlessEventNormalizer();
         let resolveExit!: () => void;
         const exited = new Promise<void>((resolve) => {
@@ -426,6 +450,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
         const fail = (error: unknown): void => {
           if (closed) return;
           closed = true;
+          if (promptTimer) clearTimeout(promptTimer);
           emitter.error(mapGrokExecError(error, { modelId: this.modelId }));
         };
         const terminateChild = async (reason?: unknown): Promise<void> => {
@@ -447,6 +472,16 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
           await cleanup();
         };
         terminate = terminateChild;
+        if (settings.timeouts?.promptMs !== undefined) {
+          promptTimer = setTimeout(() => {
+            void terminateChild(
+              new GrokCliError(
+                `Grok headless prompt timed out after ${String(settings.timeouts?.promptMs)}ms.`,
+                { code: "GROK_CLI_PROMPT_TIMEOUT" },
+              ),
+            );
+          }, settings.timeouts.promptMs);
+        }
 
         const processStreamingLine = (line: string): void => {
           if (closed) return;
@@ -500,6 +535,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
           }
         });
         child.once("error", (cause) => {
+          if (promptTimer) clearTimeout(promptTimer);
           resolveExit();
           fail(
             new GrokCliError(`Failed to start Grok CLI: ${cause.message}`, {
@@ -512,6 +548,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
           void cleanup();
         });
         child.once("close", (code, signal) => {
+          if (promptTimer) clearTimeout(promptTimer);
           processExited = true;
           resolveExit();
           options.abortSignal?.removeEventListener("abort", onAbort);
@@ -568,6 +605,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
         });
 
         const onAbort = (): void => {
+          if (promptTimer) clearTimeout(promptTimer);
           const reason = options.abortSignal
             ? abortError(options.abortSignal)
             : new Error("The Grok CLI call was aborted.");
@@ -607,7 +645,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
       args.push("--dangerously-skip-permissions");
     } else {
       if (settings.alwaysApprove) args.push("--always-approve");
-      args.push("--permission-mode", settings.permissionMode ?? "dontAsk");
+      args.push("--permission-mode", settings.permissionMode ?? "default");
     }
     if (settings.sandbox) args.push("--sandbox", settings.sandbox);
     for (const rule of settings.allowRules ?? []) args.push("--allow", rule);

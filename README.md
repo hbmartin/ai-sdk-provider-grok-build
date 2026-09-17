@@ -30,11 +30,11 @@ Cached CLI authentication is the default. For CI, set `apiKey` or `XAI_API_KEY`.
 The provider resolves the CLI in this order:
 
 1. `executablePath`.
-2. A consumer-installed `@xai-official/grok` package binary, executed directly.
+2. A `@xai-official/grok` package binary resolved from `cwd`, only when the caller explicitly trusts that directory with `allowPackageBin: true`.
 3. `grok` on `PATH`.
-4. `npx -y @xai-official/grok@^1` only when `allowNpx: true` is explicit.
+4. `npx -y @xai-official/grok@^1` only when `allowNpx: true` is explicit and the platform is not Windows.
 
-The first use performs a cached `grok --version` compatibility check and rejects pre-1.0 CLIs with a typed error. Grok is intentionally not an optional dependency of this package.
+Package discovery is disabled by default because repository-controlled `node_modules` content executes with the provider's environment, including `XAI_API_KEY`. On Windows, `.cmd` and `.bat` launchers are rejected and the `npx` fallback is disabled; use a native Grok executable on `PATH` or through `executablePath`. The first use performs a cached, bounded `grok --version` compatibility check and rejects pre-1.0 CLIs with a typed error. Grok is intentionally not an optional dependency of this package. See [binary resolution and security](docs/binary-resolution-security.md) for deployment guidance.
 
 ## Choose a mode
 
@@ -67,6 +67,7 @@ import { createGrokAgent } from "ai-sdk-provider-grok-build";
 
 const agent = createGrokAgent({
   defaultSettings: { cwd: process.cwd(), reasoningEffort: "medium" },
+  maxClients: 8,
 });
 
 try {
@@ -80,7 +81,7 @@ try {
 }
 ```
 
-`close()` stops new acquisitions, cancels active sessions, and awaits the bounded cancel → `SIGTERM` → `SIGKILL` ladder. `await agent[Symbol.asyncDispose]()` is equivalent. An exited pooled client is replaced on the next acquisition; an in-flight prompt is never retried because doing so could duplicate tool side effects.
+`close()` stops new acquisitions, cancels active sessions, and awaits the bounded cancel → `SIGTERM` → `SIGKILL` ladder. `await agent[Symbol.asyncDispose]()` is equivalent. Calling one of them is mandatory for pooled providers, including the exported `grokAgent` singleton, because pooled child processes deliberately have no idle timer or shutdown hook. The pool defaults to eight process identities; at capacity it evicts the least-recently-used idle client and rejects a new identity with `POOL_CAPACITY_EXCEEDED` when all clients are active. An exited pooled client is replaced on the next acquisition.
 
 ### `grokExec`: headless and native schemas
 
@@ -101,7 +102,7 @@ for await (const part of result.fullStream) {
 }
 ```
 
-Headless mode defaults to `permissionMode: "dontAsk"` so a missing interactive client does not turn into implicit approval. `alwaysApprove` and `dangerouslySkipPermissions` must be explicit.
+Every mode passes `--permission-mode` explicitly, including `"default"`, so ambient user or repository settings cannot silently substitute another mode. `alwaysApprove` and `dangerouslySkipPermissions` must be explicit.
 
 ## Structured output
 
@@ -135,6 +136,7 @@ Shared process settings are available in every mode:
 | Setting                   | Purpose                                                    |
 | ------------------------- | ---------------------------------------------------------- |
 | `executablePath`          | Explicit Grok binary                                       |
+| `allowPackageBin`         | Trust package-bin discovery rooted at `cwd`; default false |
 | `allowNpx`                | Opt in to the final resolver fallback                      |
 | `cwd`, `env`              | Child working directory and environment                    |
 | `apiKey`, `xaiApiBaseUrl` | Populate `XAI_API_KEY` and `XAI_API_BASE_URL`              |
@@ -144,6 +146,8 @@ Shared process settings are available in every mode:
 | `defaultModel`            | Model used when the provider is called without an argument |
 
 ACP settings additionally include `authMethod`, `reasoningEffort`, `mcpServers`, `includeRawChunks`, `permissionMode`, `alwaysApprove`, `dangerouslySkipPermissions`, `onPermissionRequest`, and filesystem handlers.
+
+`createGrokAgent` also accepts `maxClients`, a positive integer that defaults to `8`.
 
 Exec settings additionally include:
 
@@ -194,7 +198,7 @@ const metadata = result.finalStep.providerMetadata?.["grok-build"];
 console.log(metadata?.sessionId, metadata?.requestId);
 ```
 
-ACP metadata can also include `promptId`, resolved model, effort, advertised model catalog, agent version, and redacted per-model usage. Headless metadata includes its session ID, request ID, stop reason, resolved model, and redacted model usage. Terminal `end` usage is authoritative; no-cache input remains `undefined` because Grok does not establish whether its input total includes cache reads.
+ACP metadata can also include `promptId`, resolved model, effort, advertised model catalog, agent version, and redacted per-model usage. ACP accounting retains Grok's total-input semantics. Headless metadata includes its session ID, request ID, stop reason, resolved model, and redacted model usage. For headless calls, `input_tokens` maps to no-cache input, cache-read and cache-creation values map to their respective fields, and input total is their sum. Terminal `end` usage is authoritative.
 
 ## Tools, permissions, and cancellation
 
@@ -203,6 +207,8 @@ Grok-native shell, filesystem, search, fetch, and MCP tools are provider-execute
 ACP permission requests fail closed when no callback is installed. Only explicit `alwaysApprove` or `bypassPermissions`/dangerous bypass selects an allow option automatically. Use `cwd`, sandbox policy, allow/deny rules, and an isolated environment as your primary side-effect boundary.
 
 Abort and stream cancellation preserve the caller's reason, cancel the ACP session or terminate the headless child, and use bounded escalation so orphan processes are not left behind. Tool side effects already started by Grok cannot be rolled back.
+
+Automatic retries are limited to failures proven to happen before prompt dispatch. Prompt timeouts, missing terminal records, non-zero headless exits, explicit headless error events, and ACP exits after dispatch are non-retryable because a tool side effect may already have occurred.
 
 ## Prompt and media behavior
 

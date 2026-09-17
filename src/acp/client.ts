@@ -208,6 +208,21 @@ function abortReason(signal: AbortSignal): Error {
   return error;
 }
 
+async function waitAbortably<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return await promise;
+  if (signal.aborted) throw abortReason(signal);
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -314,6 +329,17 @@ export class AcpClient {
     );
   }
 
+  get isIdle(): boolean {
+    return (
+      this.isUsable &&
+      this.initializePromise === undefined &&
+      this.pending.size === 0 &&
+      this.activeSessions.size === 0 &&
+      this.sessionQueues.size === 0 &&
+      this.pendingPermissions.size === 0
+    );
+  }
+
   registerExtensionHandler(
     handler: NonNullable<AcpClientOptions["onExtension"]>,
   ): () => void {
@@ -343,9 +369,11 @@ export class AcpClient {
       );
     }
     if (this.initialized) return this.initialized;
-    if (this.initializePromise) return await this.initializePromise;
+    if (this.initializePromise) {
+      return await waitAbortably(this.initializePromise, signal);
+    }
 
-    this.initializePromise = this.initializeInternal(signal)
+    this.initializePromise = this.initializeInternal()
       .catch((error: unknown) => {
         this.fail(error);
         throw error;
@@ -353,7 +381,7 @@ export class AcpClient {
       .finally(() => {
         this.initializePromise = undefined;
       });
-    return await this.initializePromise;
+    return await waitAbortably(this.initializePromise, signal);
   }
 
   async authenticate(
@@ -445,10 +473,15 @@ export class AcpClient {
         },
       );
     }
-    return await this.requestSessionWithAuthenticationRetry(
-      "session/load",
-      params,
+    return await this.enqueueSessionOperation(
+      params.sessionId,
       signal,
+      async () =>
+        await this.requestSessionWithAuthenticationRetry(
+          "session/load",
+          params,
+          signal,
+        ),
     );
   }
 
@@ -468,25 +501,36 @@ export class AcpClient {
     params: AcpPromptParams,
     options: AcpPromptOptions = {},
   ): Promise<AcpPromptOutcome> {
-    const previous = this.sessionQueues.get(params.sessionId);
-    const operation = (previous ?? Promise.resolve())
+    return await this.enqueueSessionOperation(
+      params.sessionId,
+      options.signal,
+      async () => await this.promptInternal(params, options),
+    );
+  }
+
+  private async enqueueSessionOperation<T>(
+    sessionId: string,
+    signal: AbortSignal | undefined,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.sessionQueues.get(sessionId);
+    const queued = (previous ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
-        if (options.signal?.aborted) throw abortReason(options.signal);
-        return await this.promptInternal(params, options);
+        if (signal?.aborted) throw abortReason(signal);
+        return await operation();
       });
-    const tail = operation.then(
+    const tail = queued.then(
       () => undefined,
       () => undefined,
     );
-    this.sessionQueues.set(params.sessionId, tail);
-    try {
-      return await operation;
-    } finally {
-      if (this.sessionQueues.get(params.sessionId) === tail) {
-        this.sessionQueues.delete(params.sessionId);
+    this.sessionQueues.set(sessionId, tail);
+    void tail.finally(() => {
+      if (this.sessionQueues.get(sessionId) === tail) {
+        this.sessionQueues.delete(sessionId);
       }
-    }
+    });
+    return await waitAbortably(queued, signal);
   }
 
   private async promptInternal(
@@ -505,11 +549,6 @@ export class AcpClient {
       this.promptHandlers.set(params.sessionId, handlers);
     }
 
-    const onAbort = (): void => {
-      void this.cancelSession(params.sessionId).catch(() => undefined);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
     try {
       const result = await this.requestInternal(
         "session/prompt",
@@ -518,9 +557,17 @@ export class AcpClient {
         signal,
       );
       return { stopReason: result.stopReason, meta: result._meta };
+    } catch (error) {
+      if (
+        error instanceof AcpTimeoutError ||
+        signal?.aborted ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
+        await this.cancelSession(params.sessionId).catch(() => undefined);
+      }
+      throw error;
     } finally {
       this.activeSessions.delete(params.sessionId);
-      signal?.removeEventListener("abort", onAbort);
       if (handler) {
         const handlers = this.promptHandlers.get(params.sessionId);
         handlers?.delete(handler);
@@ -546,9 +593,7 @@ export class AcpClient {
     await this.dispose();
   }
 
-  private async initializeInternal(
-    signal?: AbortSignal,
-  ): Promise<AcpInitializeResult> {
+  private async initializeInternal(): Promise<AcpInitializeResult> {
     this.start();
     const result = await this.requestInternal(
       "initialize",
@@ -569,7 +614,7 @@ export class AcpClient {
         },
       },
       this.requestTimeoutMs,
-      signal,
+      undefined,
     );
 
     if (result.protocolVersion !== 1) {

@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearGrokVersionCacheForTests,
   ensureGrokCliVersion,
@@ -57,7 +57,14 @@ describe("Grok CLI resolution", () => {
     const binary = join(packageDirectory, "bin", "grok");
     await executable(binary, 'console.log("grok 1.0.34")');
 
-    const resolved = await resolveGrokCommand({ cwd, env: { PATH: "" } });
+    await expect(
+      resolveGrokCommand({ cwd, env: { PATH: "" } }),
+    ).rejects.toMatchObject({ code: "GROK_CLI_NOT_FOUND" });
+    const resolved = await resolveGrokCommand({
+      cwd,
+      env: { PATH: "" },
+      allowPackageBin: true,
+    });
     expect(resolved).toEqual({
       command: await fs.realpath(binary),
       prefixArgs: [],
@@ -150,6 +157,65 @@ describe("Grok CLI resolution", () => {
         source: "explicit",
       }),
     ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("waits for close so late version output is included", async () => {
+    const directory = await temporaryDirectory();
+    const command = join(directory, "late-version");
+    await executable(
+      command,
+      "process.on('exit', () => require('node:fs').writeSync(1, 'grok 1.2.7\\n'))",
+    );
+    await expect(
+      ensureGrokCliVersion({ command, prefixArgs: [], source: "explicit" }),
+    ).resolves.toBe("1.2.7");
+  });
+
+  it("times out a hung version check", async () => {
+    const directory = await temporaryDirectory();
+    const command = join(directory, "hung-version");
+    await executable(command, "setInterval(() => undefined, 1000)");
+    await expect(
+      ensureGrokCliVersion(
+        { command, prefixArgs: [], source: "explicit" },
+        { timeoutMs: 10 },
+      ),
+    ).rejects.toMatchObject({ code: "GROK_CLI_VERSION_CHECK_TIMEOUT" });
+  });
+
+  it("isolates one caller aborting a shared version check", async () => {
+    const directory = await temporaryDirectory();
+    const command = join(directory, "shared-version");
+    await executable(
+      command,
+      "setTimeout(() => console.log('grok 1.4.0'), 30)",
+    );
+    const controller = new AbortController();
+    const resolved = { command, prefixArgs: [], source: "explicit" as const };
+    const first = ensureGrokCliVersion(resolved, {
+      timeoutMs: 500,
+      signal: controller.signal,
+    });
+    const second = ensureGrokCliVersion(resolved, { timeoutMs: 500 });
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    await expect(second).resolves.toBe("1.4.0");
+  });
+
+  it("rejects Windows command scripts and disables the npx fallback", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      await expect(
+        resolveGrokCommand({ executablePath: "C:/bin/grok.cmd" }),
+      ).rejects.toMatchObject({
+        code: "GROK_CLI_WINDOWS_SCRIPT_UNSUPPORTED",
+      });
+      await expect(
+        resolveGrokCommand({ allowNpx: true, env: { PATH: "" } }),
+      ).rejects.toMatchObject({ code: "GROK_CLI_WINDOWS_NPX_UNSUPPORTED" });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("honors normal PATH delimiter semantics", () => {

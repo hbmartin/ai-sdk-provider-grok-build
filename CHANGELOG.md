@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added opt-in `allowPackageBin`, bounded/abortable version checks, headless prompt deadlines, strict filesystem settings, and a Windows Node 22 CI job.
+- Added `maxClients` for pooled agents, with a default of eight, idle LRU eviction, and `POOL_CAPACITY_EXCEEDED` when every client is active.
+
+### Changed
+
+- CLI resolution no longer executes packages from `cwd` unless explicitly trusted. This is a security migration for the next minor release. Windows now requires a native executable and rejects `.cmd`, `.bat`, and `npx` launchers.
+- Permission mode is always explicit. Version collection waits for process close, ACP initialization is abort-isolated, queued prompts cancel immediately, session loads serialize with prompts, and pooled teardown remains mandatory.
+- Headless usage now reports no-cache, cache-read, cache-write, and their calculated input total. Optional event compatibility and error-message preservation are more precise.
+
+### Fixed
+
+- Prevented per-call reasoning effort from mutating model defaults, replayed session history from leaking into live output, and post-dispatch failures from being retried.
+- Prompt timeouts now cancel or terminate their active work before releasing resources, and missing terminal records/non-zero exits are non-retryable.
+
 ## [1.1.0] - 2026-09-16
 
 ### Added

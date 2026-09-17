@@ -29,5 +29,11 @@ describe("createGrokAgent", () => {
     expect(() => Reflect.construct(grokAgent as never, [])).toThrow(
       "new keyword",
     );
+    expect(() => createGrokAgent({ maxClients: 0 })).toThrow(
+      "positive integer",
+    );
+    expect(() => createGrokAgent({ maxClients: 1.5 })).toThrow(
+      "positive integer",
+    );
   });
 });

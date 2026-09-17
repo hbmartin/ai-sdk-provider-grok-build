@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -36,9 +36,14 @@ for (const markdownPath of markdownFiles) {
       failures.push(`${markdownPath}: missing link target ${target}`);
     }
   }
-  for (const match of markdown.matchAll(/`([\w-]+\.ts)`/g)) {
-    linkedExamples.add(match[1]);
-  }
+}
+
+const examplesReadme = await fs.readFile(
+  join(root, "examples", "README.md"),
+  "utf8",
+);
+for (const match of examplesReadme.matchAll(/`([\w-]+\.ts)`/g)) {
+  linkedExamples.add(match[1]);
 }
 
 const examples = allFiles
@@ -46,7 +51,7 @@ const examples = allFiles
     (path) =>
       dirname(path) === join(root, "examples") && extname(path) === ".ts",
   )
-  .map((path) => path.slice(path.lastIndexOf("/") + 1));
+  .map((path) => basename(path));
 for (const example of examples) {
   if (!linkedExamples.has(example)) {
     failures.push(`examples/README.md does not list ${example}`);
