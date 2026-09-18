@@ -1,9 +1,9 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { AcpClient, NdjsonFramer, type AcpChildProcess } from "./client.js";
-import { AcpSpawnError } from "./errors.js";
+import { AcpProtocolError, AcpSpawnError } from "./errors.js";
 import type {
   AcpSessionUpdateParams,
   AcpMessageChunkUpdate,
@@ -163,6 +163,46 @@ class StubbornChild extends FixtureChild {
   }
 }
 
+class CustomStdinChild extends EventEmitter implements AcpChildProcess {
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  private exited = false;
+
+  constructor(readonly stdin: Writable) {
+    super();
+  }
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    if (!this.exited) {
+      this.exited = true;
+      this.stdout.end();
+      this.stderr.end();
+      queueMicrotask(() =>
+        this.emit("exit", null, typeof signal === "string" ? signal : null),
+      );
+    }
+    return true;
+  }
+}
+
+function initializeResult(extra: Record<string, unknown> = {}) {
+  return {
+    protocolVersion: 1,
+    agentCapabilities: {
+      loadSession: true,
+      promptCapabilities: {
+        image: false,
+        audio: false,
+        embeddedContext: true,
+      },
+      mcpCapabilities: { http: true, sse: true },
+      sessionCapabilities: {},
+    },
+    authMethods: [],
+    ...extra,
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -214,7 +254,7 @@ describe("AcpClient fixture replay", () => {
     child.send({
       jsonrpc: "2.0",
       id: firstSession.id,
-      error: { code: -32001, message: "Authentication required" },
+      error: { code: -32000, message: "Authentication required" },
     });
     await new Promise((resolve) => setImmediate(resolve));
     const sessionRequests = child.requests.filter(
@@ -683,6 +723,50 @@ describe("AcpClient fixture replay", () => {
     await client.dispose();
   });
 
+  it("sends boolean session configuration values", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/set_config_option",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.setConfigOption({
+      sessionId: "session-boolean",
+      configId: "streaming",
+      type: "boolean",
+      value: false,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests.find(
+      (message) =>
+        "method" in message && message.method === "session/set_config_option",
+    ) as JsonRpcRequest;
+    expect(request.params).toEqual({
+      sessionId: "session-boolean",
+      configId: "streaming",
+      type: "boolean",
+      value: false,
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: {
+        configOptions: [
+          {
+            id: "streaming",
+            name: "Streaming",
+            type: "boolean",
+            currentValue: false,
+          },
+        ],
+      },
+    });
+    await expect(pending).resolves.toMatchObject({
+      configOptions: [
+        { id: "streaming", type: "boolean", currentValue: false },
+      ],
+    });
+    await client.dispose();
+  });
+
   it("keeps a client non-idle until its generation lease is released", () => {
     const client = new AcpClient();
     const release = client.acquireLease();
@@ -789,7 +873,7 @@ describe("AcpClient fixture replay", () => {
     child.send({
       jsonrpc: "2.0",
       id: session.id,
-      error: { code: -32001, message: "Authentication required" },
+      error: { code: -32000, message: "Authentication required" },
     });
     await new Promise((resolve) => setImmediate(resolve));
     controller.abort();
@@ -869,6 +953,217 @@ describe("AcpClient failures", () => {
       "Invalid JSON from Grok ACP stdout",
     );
     expect(child.killSignals).toContain("SIGTERM");
+  });
+
+  it("rejects EPIPE writes without emitting an unhandled stream error", async () => {
+    const pipeError = Object.assign(new Error("write EPIPE"), {
+      code: "EPIPE",
+    });
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(pipeError);
+      },
+    });
+    const child = new CustomStdinChild(stdin);
+    const client = new AcpClient({ spawn: () => child });
+
+    await expect(client.initialize()).rejects.toMatchObject({ code: "EPIPE" });
+    expect(client.isUsable).toBe(false);
+    await client.dispose();
+  });
+
+  it("rejects writes immediately when stdin is already destroyed", async () => {
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    stdin.destroy();
+    const child = new CustomStdinChild(stdin);
+    const client = new AcpClient({ spawn: () => child });
+
+    await expect(client.initialize()).rejects.toMatchObject({
+      code: "STDIN_NOT_WRITABLE",
+    });
+    expect(client.isUsable).toBe(false);
+    await client.dispose();
+  });
+
+  it("continues the serialized write queue after a rejected write", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    vi.spyOn(child.stdin, "write").mockImplementationOnce(() => {
+      throw Object.assign(new Error("temporary write failure"), {
+        code: "EIO",
+      });
+    });
+
+    await expect(
+      client.notify("session/cancel", { sessionId: "first" }),
+    ).rejects.toMatchObject({ code: "EIO" });
+    await expect(
+      client.notify("session/cancel", { sessionId: "second" }),
+    ).resolves.toBeUndefined();
+    expect(child.requests).toContainEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: "second" },
+    });
+    await client.dispose();
+  });
+
+  it("normalizes nullable initialize model state before caching it", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "initialize",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests[0] as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: initializeResult({ _meta: { modelState: null } }),
+    });
+
+    const initialized = await pending;
+    expect(initialized._meta).not.toHaveProperty("modelState");
+    expect(await client.initialize()).toBe(initialized);
+    await client.dispose();
+  });
+
+  it("rejects malformed initialize model metadata with redacted data", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "initialize",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests[0] as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: initializeResult({
+        _meta: {
+          modelState: {
+            currentModelId: "grok-4.5",
+            availableModels: [
+              {
+                modelId: "grok-4.5",
+                name: "Grok 4.5",
+                apiKey: "wire-secret",
+                _meta: { reasoningEfforts: { invalid: true } },
+              },
+            ],
+          },
+        },
+      }),
+    });
+
+    const error = await pending.catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(AcpProtocolError);
+    expect(JSON.stringify((error as AcpProtocolError).data)).not.toContain(
+      "wire-secret",
+    );
+    expect(JSON.stringify((error as AcpProtocolError).data)).toContain(
+      "[REDACTED]",
+    );
+    expect(client.isUsable).toBe(false);
+    await client.dispose();
+  });
+
+  it("validates and preserves grouped, boolean, and future config options", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/new",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.newSession({ cwd: "/fixture", mcpServers: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests.find(
+      (message) => "method" in message && message.method === "session/new",
+    ) as JsonRpcRequest;
+    const configOptions = [
+      {
+        id: "model",
+        name: "Model",
+        type: "select",
+        currentValue: "grok-4.5",
+        options: [
+          {
+            group: "grok",
+            name: "Grok",
+            options: [{ value: "grok-4.5", name: "Grok 4.5" }],
+          },
+        ],
+      },
+      {
+        id: "streaming",
+        name: "Streaming",
+        type: "boolean",
+        currentValue: true,
+      },
+      {
+        id: "future-option",
+        name: "Future option",
+        type: "range",
+        currentValue: 3,
+        bounds: { minimum: 1, maximum: 5 },
+      },
+    ];
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: { sessionId: "session-config", configOptions },
+    });
+
+    await expect(pending).resolves.toMatchObject({ configOptions });
+    await client.dispose();
+  });
+
+  it("keeps malformed session responses local to their request", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/new",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const malformed = client.newSession({ cwd: "/fixture", mcpServers: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const first = child.requests.find(
+      (message) => "method" in message && message.method === "session/new",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: first.id,
+      result: {
+        sessionId: "bad-session",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            type: "select",
+            currentValue: "grok-4.5",
+            options: [{ value: "grok-4.5" }],
+          },
+        ],
+      },
+    });
+    await expect(malformed).rejects.toBeInstanceOf(AcpProtocolError);
+    expect(client.isUsable).toBe(true);
+
+    const healthy = client.newSession({ cwd: "/fixture", mcpServers: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const requests = child.requests.filter(
+      (message) => "method" in message && message.method === "session/new",
+    ) as JsonRpcRequest[];
+    child.send({
+      jsonrpc: "2.0",
+      id: requests[1]?.id,
+      result: { sessionId: "healthy-session" },
+    });
+    await expect(healthy).resolves.toMatchObject({
+      sessionId: "healthy-session",
+    });
+    await client.dispose();
   });
 
   it("includes stderr when the agent exits before emitting any stdout", async () => {
@@ -1007,7 +1302,7 @@ describe("AcpClient failures", () => {
 });
 
 describe("AcpClient agent requests", () => {
-  it("continues reading other sessions while a permission decision is pending", async () => {
+  it("serializes later inbound messages behind a permission decision", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/prompt",
     ]);
@@ -1067,8 +1362,13 @@ describe("AcpClient agent requests", () => {
       result: { stopReason: "end_turn" },
     });
 
-    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
-    expect(updates).toEqual(["agent_message_chunk"]);
+    let promptSettled = false;
+    void prompt.finally(() => {
+      promptSettled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(promptSettled).toBe(false);
+    expect(updates).toEqual([]);
     expect(
       child.requests.some(
         (message) =>
@@ -1080,6 +1380,8 @@ describe("AcpClient agent requests", () => {
     decidePermission({
       outcome: { outcome: "selected", optionId: "allow" },
     });
+    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
+    expect(updates).toEqual(["agent_message_chunk"]);
     await vi.waitFor(() =>
       expect(child.requests).toContainEqual({
         jsonrpc: "2.0",
@@ -1088,6 +1390,104 @@ describe("AcpClient agent requests", () => {
       }),
     );
     await vi.waitFor(() => expect(client.isIdle).toBe(true));
+    await client.dispose();
+  });
+
+  it("cancels a pending permission before closing stdin during disposal", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    let decidePermission!: (result: AcpRequestPermissionResult) => void;
+    let permissionStarted = false;
+    const client = new AcpClient({
+      authMethod: false,
+      spawn: () => child,
+      onPermissionRequest: () =>
+        new Promise<AcpRequestPermissionResult>((resolve) => {
+          permissionStarted = true;
+          decidePermission = resolve;
+        }),
+    });
+    await client.initialize();
+    child.send({
+      jsonrpc: "2.0",
+      id: "permission-dispose",
+      method: "session/request_permission",
+      params: {
+        sessionId: "session-dispose",
+        toolCall: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call-dispose",
+        },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(permissionStarted).toBe(true));
+
+    await expect(client.dispose()).resolves.toBeUndefined();
+    decidePermission({
+      outcome: { outcome: "selected", optionId: "allow" },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(client.failure).toBeUndefined();
+  });
+
+  it("processes filesystem writes to the same path in FIFO order", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    const started: string[] = [];
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const client = new AcpClient({
+      authMethod: false,
+      spawn: () => child,
+      fileSystem: {
+        writeTextFile: async ({ content }) => {
+          started.push(content);
+          if (content === "first") await firstHeld;
+          return null;
+        },
+      },
+    });
+    await client.initialize();
+    for (const [id, content] of [
+      ["write-first", "first"],
+      ["write-second", "second"],
+    ] as const) {
+      child.send({
+        jsonrpc: "2.0",
+        id,
+        method: "fs/write_text_file",
+        params: {
+          sessionId: "session-write",
+          path: "/fixture/shared.txt",
+          content,
+        },
+      });
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(started).toEqual(["first"]);
+
+    releaseFirst();
+    await vi.waitFor(() =>
+      expect(
+        child.requests.filter(
+          (message) =>
+            !("method" in message) &&
+            ["write-first", "write-second"].includes(String(message.id)),
+        ),
+      ).toHaveLength(2),
+    );
+    expect(started).toEqual(["first", "second"]);
+    const responses = child.requests.filter(
+      (message) =>
+        !("method" in message) &&
+        ["write-first", "write-second"].includes(String(message.id)),
+    );
+    expect(
+      responses.map((response) => ("id" in response ? response.id : null)),
+    ).toEqual(["write-first", "write-second"]);
     await client.dispose();
   });
 

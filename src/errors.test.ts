@@ -39,29 +39,35 @@ describe("mapAcpError", () => {
     });
   });
 
-  it("preserves authentication-required initialize RPC data", () => {
+  it("maps the ACP authentication-required code to the auth surface", () => {
     const mapped = mapAcpError(
       new AcpJsonRpcError("initialize", {
-        code: -32001,
+        code: -32000,
         message: "Authentication required",
       }),
     );
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it("does not reinterpret resource-not-found text as authentication", () => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("session/load", {
+        code: -32002,
+        message: "API key resource not found",
+      }),
+    );
     expect(mapped).toBeInstanceOf(APICallError);
-    expect(mapped).toMatchObject({
-      isRetryable: true,
-      data: {
-        code: "JSON_RPC_ERROR",
-        rpcCode: -32001,
-        method: "initialize",
-      },
-    });
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toMatchObject({ isRetryable: false });
   });
 
   it.each([
-    { rpcCode: -32001, postDispatch: false, retryable: true },
+    { rpcCode: -32603, postDispatch: false, retryable: true },
+    { rpcCode: -32002, postDispatch: false, retryable: false },
+    { rpcCode: -32800, postDispatch: false, retryable: false },
     { rpcCode: -32700, postDispatch: false, retryable: false },
     { rpcCode: -32601, postDispatch: false, retryable: false },
-    { rpcCode: -32001, postDispatch: true, retryable: false },
+    { rpcCode: -32603, postDispatch: true, retryable: false },
   ])(
     "maps JSON-RPC code $rpcCode with postDispatch=$postDispatch",
     ({ rpcCode, postDispatch, retryable }) => {
@@ -140,7 +146,7 @@ describe("mapGrokExecError", () => {
     ).toBeInstanceOf(APICallError);
   });
 
-  it("does not infer authentication from process-exit stderr", () => {
+  it("recognizes authentication in process-exit stderr", () => {
     const failure = new GrokCliError("Grok CLI exited with code 7", {
       code: "GROK_CLI_PROCESS_EXIT",
       exitCode: 7,
@@ -148,29 +154,17 @@ describe("mapGrokExecError", () => {
     });
     const mapped = mapGrokExecError(failure, { modelId: "grok-4.6" });
 
-    expect(mapped).toBeInstanceOf(APICallError);
-    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
-    expect(mapped).toMatchObject({
-      cause: failure,
-      isRetryable: false,
-      requestBodyValues: { modelId: "grok-4.6" },
-      data: {
-        code: "GROK_CLI_PROCESS_EXIT",
-        exitCode: 7,
-        stderr: "login required: configure API_KEY",
-      },
-    });
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
   });
 
-  it("does not infer authentication from headless stderr alone", () => {
+  it("recognizes authentication in headless stderr", () => {
     const mapped = mapGrokExecError(
       new GrokCliError("tool service unavailable", {
         code: "GROK_CLI_HEADLESS_ERROR",
         stderr: "not signed in",
       }),
     );
-    expect(mapped).toBeInstanceOf(APICallError);
-    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
   });
 
   it("retries only pre-dispatch spawn failures", () => {

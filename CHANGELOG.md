@@ -25,10 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prompt timeouts now cancel or terminate their active work before releasing resources, and missing terminal records/non-zero exits are non-retryable.
 - Pool identity now uses effective process and callback options; active generation leases prevent live clients from being evicted, and `close()` drains rejected detached disposals.
 - Initialization/session extension notifications are captured before session creation and filtered to their owning session, while Windows PATH lookup continues past script shims to native executables.
-- Headless tool streams now reject status-less progress after a final result, and CI uses least-privilege tokens with commit-pinned actions.
-- Pooled ACP clients now isolate consumer update failures by generation and continue processing other sessions while permission decisions are pending.
-- Error mapping preserves non-authentication process-exit diagnostics, JSON-RPC retryability excludes deterministic protocol errors, and malformed model/configuration payloads produce redacted protocol errors.
-- Explicitly undefined overrides no longer erase provider defaults, and legacy structured `result: null` payloads are preserved.
+- Metadata-only headless tool updates after a final result are ignored, while regressive pending/in-progress updates still fail; CI uses least-privilege tokens with commit-pinned actions.
+- ACP agent requests are processed in arrival order, stdin failures cannot crash or strand the host, and consumer update failures remain isolated from prompt success.
+- ACP response validation now lives at the low-level client boundary, accepts grouped/boolean/future configuration options, validates reasoning metadata, and redacts malformed payloads.
+- Authentication is recognized from structured-output stderr, and pre-dispatch JSON-RPC retries are limited to internal error `-32603`; authentication, missing resources, cancellation, and post-dispatch failures are not retried.
+- Per-call `dangerouslySkipPermissions: false` overrides provider defaults, custom client factories retain ownership of ACP arguments, and legacy `result: null` wrappers fall back to valid `text`.
 
 ## [1.1.0] - 2026-09-16
 

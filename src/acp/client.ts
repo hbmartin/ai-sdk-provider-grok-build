@@ -44,6 +44,7 @@ import type {
   JsonRpcSuccess,
   JsonValue,
 } from "./protocol.js";
+import { validateAcpResponse } from "./validation.js";
 
 const DEFAULT_ARGS = ["--no-auto-update", "agent", "stdio"];
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -164,7 +165,7 @@ type RequestHandler<Method extends keyof AcpAgentRequestMap> = (
   | Promise<AcpAgentRequestMap[Method]["result"]>;
 
 interface PendingRequest {
-  method: string;
+  method: keyof AcpRequestMap;
   resolve(value: unknown): void;
   reject(error: unknown): void;
   timer: NodeJS.Timeout;
@@ -258,9 +259,7 @@ function errorMessage(error: unknown): string {
 }
 
 function isAuthenticationRpcError(error: unknown): boolean {
-  if (!(error instanceof AcpJsonRpcError)) return false;
-  const normalized = `${error.rpcCode} ${error.message}`.toLowerCase();
-  return /auth|login|token|unauthori[sz]ed|401/.test(normalized);
+  return error instanceof AcpJsonRpcError && error.rpcCode === -32000;
 }
 
 export class AcpClient {
@@ -299,7 +298,6 @@ export class AcpClient {
   private readonly activeSessions = new Set<string>();
   private readonly sessionQueues = new Map<string, Promise<void>>();
   private readonly pendingPermissions = new Map<JsonRpcId, PendingPermission>();
-  private readonly agentRequestTasks = new Set<Promise<void>>();
   private writeQueue: Promise<void> = Promise.resolve();
   private readQueue: Promise<void> = Promise.resolve();
   private initializePromise?: Promise<AcpInitializeResult>;
@@ -365,8 +363,7 @@ export class AcpClient {
       this.pending.size === 0 &&
       this.activeSessions.size === 0 &&
       this.sessionQueues.size === 0 &&
-      this.pendingPermissions.size === 0 &&
-      this.agentRequestTasks.size === 0
+      this.pendingPermissions.size === 0
     );
   }
 
@@ -742,6 +739,8 @@ export class AcpClient {
     }
 
     this.shutdownRequested = true;
+    this.pendingPermissions.forEach((permission) => permission.cancel());
+    this.pendingPermissions.clear();
     if (this.state === "running") {
       const sessionIds = [...this.activeSessions];
       await Promise.allSettled(
@@ -773,8 +772,6 @@ export class AcpClient {
     this.state = "disposed";
     this.rejectAll(disposalError);
     this.activeSessions.clear();
-    this.pendingPermissions.forEach((permission) => permission.cancel());
-    this.pendingPermissions.clear();
   }
 
   private async waitForExit(timeoutMs: number): Promise<boolean> {
@@ -840,7 +837,9 @@ export class AcpClient {
     const framer = new NdjsonFramer((line) => {
       this.readQueue = this.readQueue
         .then(async () => await this.handleLine(line))
-        .catch((error: unknown) => this.fail(error));
+        .catch((error: unknown) => {
+          if (!this.shutdownRequested && !this.childExited) this.fail(error);
+        });
     });
     this.child.stdout.on("data", (chunk: Buffer | string) =>
       framer.push(chunk),
@@ -852,9 +851,23 @@ export class AcpClient {
     this.child.stderr.on("data", (chunk: Buffer | string) =>
       this.captureStderr(chunk),
     );
+    this.child.stdin.on("error", (error) => {
+      if (!this.shutdownRequested) this.fail(this.createStdinError(error));
+    });
+    this.child.stdin.on("close", () => {
+      if (!this.shutdownRequested && !this.childExited) {
+        this.fail(
+          new AcpError("Grok ACP stdin closed while the process was running.", {
+            code: "STDIN_CLOSED",
+          }),
+        );
+      }
+    });
     this.child.on("error", (error) => this.fail(this.createSpawnError(error)));
     this.child.on("exit", (code, signal) => {
       this.childExited = true;
+      this.pendingPermissions.forEach((permission) => permission.cancel());
+      this.pendingPermissions.clear();
       this.resolveExit?.();
       void this.handleProcessExit(code, signal);
     });
@@ -895,6 +908,18 @@ export class AcpClient {
       {
         cause: error,
         code: nodeError?.code,
+      },
+    );
+  }
+
+  private createStdinError(error: unknown): AcpError {
+    const nodeError = error as NodeJS.ErrnoException;
+    return new AcpError(
+      `Failed to write to Grok ACP stdin: ${errorMessage(error)}`,
+      {
+        cause: error,
+        code: nodeError.code ?? "STDIN_WRITE_FAILED",
+        stderr: this.stderr,
       },
     );
   }
@@ -951,18 +976,50 @@ export class AcpClient {
 
   private writeMessage(message: object): Promise<void> {
     const operation = this.writeQueue.then(async () => {
-      if (!this.child || this.state !== "running") {
+      if (!this.child || this.state !== "running" || this.childExited) {
         throw (
           this.lastFailure ?? new AcpError("Grok ACP process is not running.")
         );
       }
       const data = `${JSON.stringify(message)}\n`;
-      if (!this.child.stdin.write(data)) {
-        await new Promise<void>((resolve, reject) => {
-          this.child?.stdin.once("drain", resolve);
-          this.child?.stdin.once("error", reject);
-        });
-      }
+      const stdin = this.child.stdin;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = (): void => {
+          stdin.removeListener("error", onError);
+          stdin.removeListener("close", onClose);
+        };
+        const settle = (error?: unknown): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (error === undefined || error === null) resolve();
+          else reject(this.createStdinError(error));
+        };
+        const onError = (error: Error): void => settle(error);
+        const onClose = (): void =>
+          settle(
+            new AcpError("Grok ACP stdin closed before the write completed.", {
+              code: "STDIN_CLOSED",
+            }),
+          );
+
+        stdin.once("error", onError);
+        stdin.once("close", onClose);
+        if (stdin.destroyed || stdin.writableEnded || !stdin.writable) {
+          settle(
+            new AcpError("Grok ACP stdin is not writable.", {
+              code: "STDIN_NOT_WRITABLE",
+            }),
+          );
+          return;
+        }
+        try {
+          stdin.write(data, (error) => settle(error));
+        } catch (error) {
+          settle(error);
+        }
+      });
     });
     this.writeQueue = operation.catch(() => undefined);
     return operation;
@@ -1005,7 +1062,7 @@ export class AcpClient {
       );
     }
     if ("id" in record) {
-      this.dispatchAgentRequest(record as unknown as JsonRpcRequest);
+      await this.handleAgentRequest(record as unknown as JsonRpcRequest);
       return;
     }
     await this.handleNotification(
@@ -1030,7 +1087,16 @@ export class AcpClient {
         }),
       );
     } else {
-      pending.resolve((record as unknown as JsonRpcSuccess).result);
+      try {
+        pending.resolve(
+          validateAcpResponse(
+            pending.method,
+            (record as unknown as JsonRpcSuccess).result,
+          ),
+        );
+      } catch (error) {
+        pending.reject(error);
+      }
     }
   }
 
@@ -1066,14 +1132,6 @@ export class AcpClient {
     } catch {
       // Consumer hooks are observational and cannot corrupt protocol correlation.
     }
-  }
-
-  private dispatchAgentRequest(request: JsonRpcRequest): void {
-    const task = this.handleAgentRequest(request);
-    this.agentRequestTasks.add(task);
-    void task
-      .catch((error: unknown) => this.fail(error))
-      .finally(() => this.agentRequestTasks.delete(task));
   }
 
   private async handleAgentRequest(request: JsonRpcRequest): Promise<void> {

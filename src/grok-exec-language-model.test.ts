@@ -458,9 +458,26 @@ describe("GrokExecLanguageModel", () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it("preserves a legacy structured result whose value is null", async () => {
+  it("uses legacy text when the structured result value is null", async () => {
     const { model } = fixtureModel(
       JSON.stringify({ result: null, text: "fallback", stopReason: "EndTurn" }),
+    );
+    const result = await model.doGenerate(
+      callOptions("json", {
+        responseFormat: { type: "json", schema: { type: "null" } },
+      }),
+    );
+
+    expect(result.content).toContainEqual({ type: "text", text: "fallback" });
+  });
+
+  it("preserves an explicit null structured output", async () => {
+    const { model } = fixtureModel(
+      JSON.stringify({
+        structuredOutput: null,
+        text: "fallback",
+        stopReason: "EndTurn",
+      }),
     );
     const result = await model.doGenerate(
       callOptions("json", {

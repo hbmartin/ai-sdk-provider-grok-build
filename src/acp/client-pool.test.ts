@@ -23,6 +23,31 @@ class HoldingChild extends EventEmitter implements AcpChildProcess {
   }
 }
 
+class InitializeChild extends HoldingChild {
+  constructor(result: unknown) {
+    super();
+    let buffer = "";
+    this.stdin.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      let newline = buffer.indexOf("\n");
+      while (newline !== -1) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        const request = JSON.parse(line) as {
+          id?: string | number;
+          method?: string;
+        };
+        if (request.method === "initialize") {
+          this.stdout.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`,
+          );
+        }
+        newline = buffer.indexOf("\n");
+      }
+    });
+  }
+}
+
 describe("AcpClientPool", () => {
   it("reuses matching usable clients and separates process-affecting settings", async () => {
     const pool = new AcpClientPool();
@@ -82,6 +107,48 @@ describe("AcpClientPool", () => {
     await expect(first.initialize()).rejects.toMatchObject({ code: "EIO" });
     expect(first.isUsable).toBe(false);
     expect(pool.acquire(options)).not.toBe(first);
+    await pool.close();
+  });
+
+  it("replaces a client after malformed initialization metadata", async () => {
+    const valid = {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true },
+      authMethods: [],
+    };
+    let spawned = 0;
+    const spawn = () =>
+      new InitializeChild(
+        spawned++ === 0
+          ? {
+              ...valid,
+              _meta: {
+                modelState: {
+                  currentModelId: "grok-4.5",
+                  availableModels: [
+                    {
+                      modelId: "grok-4.5",
+                      name: "Grok 4.5",
+                      _meta: { reasoningEfforts: "invalid" },
+                    },
+                  ],
+                },
+              },
+            }
+          : valid,
+      );
+    const options = { spawn };
+    const pool = new AcpClientPool();
+    const first = pool.acquire(options);
+    await expect(first.initialize()).rejects.toMatchObject({
+      code: "PROTOCOL_ERROR",
+    });
+
+    const replacement = pool.acquire(options);
+    expect(replacement).not.toBe(first);
+    await expect(replacement.initialize()).resolves.toMatchObject({
+      protocolVersion: 1,
+    });
     await pool.close();
   });
 

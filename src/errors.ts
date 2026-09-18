@@ -45,6 +45,9 @@ export function createGrokBuildAuthenticationError(
   return new LoadAPIKeyError({ message });
 }
 
+const AUTHENTICATION_FAILURE =
+  /\b(?:login|unauthorized|authentication|authenticate|authrequired|authorizationrequired)\b|not\s+(?:logged|signed)(?:\s+in)?|api[_\s-]?key|\b401\b/i;
+
 export function mapAcpError(
   error: unknown,
   requestBodyValues?: unknown,
@@ -60,6 +63,9 @@ export function mapAcpError(
     return error;
   }
   if (error instanceof AcpAuthenticationError) {
+    return createGrokBuildAuthenticationError(error.message);
+  }
+  if (error instanceof AcpJsonRpcError && error.rpcCode === -32000) {
     return createGrokBuildAuthenticationError(error.message);
   }
 
@@ -82,9 +88,7 @@ export function mapAcpError(
     !options.postDispatch &&
     (error instanceof AcpTimeoutError ||
       error instanceof AcpProcessExitError ||
-      (error instanceof AcpJsonRpcError &&
-        error.rpcCode >= -32099 &&
-        error.rpcCode <= -32000));
+      (error instanceof AcpJsonRpcError && error.rpcCode === -32603));
 
   return new APICallError({
     message:
@@ -113,10 +117,11 @@ export function mapGrokExecError(
   const cliError = error instanceof GrokCliError ? error : undefined;
   const message = error instanceof Error ? error.message : String(error);
   const authenticationFailure =
-    cliError?.code === "GROK_CLI_HEADLESS_ERROR" &&
-    /\b(?:login|unauthorized|authentication|authenticate|authrequired|authorizationrequired)\b|not\s+(?:logged|signed)(?:\s+in)?|api[_\s-]?key|\b401\b/i.test(
-      message,
-    );
+    cliError !== undefined &&
+    ["GROK_CLI_HEADLESS_ERROR", "GROK_CLI_PROCESS_EXIT"].includes(
+      cliError.code,
+    ) &&
+    AUTHENTICATION_FAILURE.test(`${message}\n${cliError.stderr ?? ""}`);
   if (authenticationFailure) {
     return createGrokBuildAuthenticationError(message);
   }

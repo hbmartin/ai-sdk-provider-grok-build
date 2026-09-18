@@ -19,6 +19,7 @@ import type {
 } from "@ai-sdk/provider";
 import { APICallError } from "@ai-sdk/provider";
 import { parseProviderOptions } from "@ai-sdk/provider-utils";
+import { abortError } from "./abort.js";
 import { NdjsonFramer } from "./acp/client.js";
 import { AcpProtocolError, stderrTail } from "./acp/errors.js";
 import type { JsonValue } from "./acp/protocol.js";
@@ -150,13 +151,6 @@ function normalizeUsage(source?: Record<string, unknown>) {
     ),
     raw: source ? redactSensitiveData(source) : undefined,
   };
-}
-
-function abortError(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
-  const error = new Error("The Grok CLI call was aborted.");
-  error.name = "AbortError";
-  return error;
 }
 
 function delay(milliseconds: number): Promise<void> {
@@ -409,7 +403,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
     };
     if (options.abortSignal?.aborted) {
       await cleanup();
-      throw abortError(options.abortSignal);
+      throw abortError(options.abortSignal, "The Grok CLI call was aborted.");
     }
 
     let terminate: ((reason?: unknown) => Promise<void>) | undefined;
@@ -621,7 +615,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
         const onAbort = (): void => {
           if (promptTimer) clearTimeout(promptTimer);
           const reason = options.abortSignal
-            ? abortError(options.abortSignal)
+            ? abortError(options.abortSignal, "The Grok CLI call was aborted.")
             : new Error("The Grok CLI call was aborted.");
           if (!closed) {
             closed = true;
@@ -729,9 +723,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
       ? Object.hasOwn(wrapper, "structuredOutput")
         ? wrapper.structuredOutput
         : wrapper.structured_output
-      : Object.hasOwn(wrapper, "result")
-        ? wrapper.result
-        : wrapper.text;
+      : (wrapper.result ?? wrapper.text);
     if (value === undefined) {
       throw new AcpProtocolError(
         "Grok structured output omitted the generated JSON payload.",
