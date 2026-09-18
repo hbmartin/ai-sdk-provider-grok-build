@@ -50,6 +50,61 @@ describe("validateAcpResponse", () => {
     ).toThrow(AcpProtocolError);
   });
 
+  it("normalizes null capability fields and rejects malformed non-null fields", () => {
+    expect(
+      validateAcpResponse("initialize", {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: null,
+          promptCapabilities: {
+            image: null,
+            audio: true,
+            embeddedContext: null,
+          },
+          mcpCapabilities: null,
+          sessionCapabilities: null,
+          auth: null,
+        },
+        authMethods: null,
+      }),
+    ).toMatchObject({
+      agentCapabilities: {
+        loadSession: false,
+        promptCapabilities: {
+          image: false,
+          audio: true,
+          embeddedContext: false,
+        },
+        mcpCapabilities: { http: false, sse: false },
+        sessionCapabilities: {},
+        auth: {},
+      },
+      authMethods: [],
+    });
+    expect(
+      validateAcpResponse("initialize", {
+        protocolVersion: 1,
+        agentCapabilities: null,
+        authMethods: null,
+      }),
+    ).toMatchObject({
+      agentCapabilities: { loadSession: false },
+      authMethods: [],
+    });
+    for (const value of [
+      { agentCapabilities: { promptCapabilities: [] } },
+      { agentCapabilities: { auth: [] } },
+      { authMethods: {} },
+    ]) {
+      expect(() =>
+        validateAcpResponse("initialize", {
+          protocolVersion: 1,
+          ...value,
+        }),
+      ).toThrow(AcpProtocolError);
+    }
+  });
+
   it("normalizes missing reasoning effort ids and labels to their value", () => {
     const result = validateAcpResponse("initialize", {
       protocolVersion: 1,
@@ -92,9 +147,7 @@ describe("validateAcpResponse", () => {
 
   it("validates authenticate terminal responses", () => {
     expect(validateAcpResponse("authenticate", {})).toEqual({});
-    expect(() => validateAcpResponse("authenticate", null)).toThrow(
-      AcpProtocolError,
-    );
+    expect(validateAcpResponse("authenticate", null)).toEqual({});
     expect(() => validateAcpResponse("authenticate", { _meta: [] })).toThrow(
       AcpProtocolError,
     );

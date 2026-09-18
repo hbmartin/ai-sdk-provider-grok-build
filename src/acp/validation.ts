@@ -240,7 +240,7 @@ function validateImplementation(
 }
 
 function validateAuthMethods(value: unknown, source: string): AcpAuthMethod[] {
-  if (value === undefined) return [];
+  if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) return malformed(source, value);
   return value.map((method, index) => {
     if (
@@ -260,7 +260,7 @@ function validateAgentCapabilities(
   value: unknown,
   source: string,
 ): AcpAgentCapabilities {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return {
       loadSession: false,
       promptCapabilities: {
@@ -276,6 +276,7 @@ function validateAgentCapabilities(
   if (
     !isRecord(value) ||
     (value.loadSession !== undefined &&
+      value.loadSession !== null &&
       typeof value.loadSession !== "boolean") ||
     !optionalMeta(value._meta)
   ) {
@@ -315,7 +316,7 @@ function validateBooleanCapabilities<const Key extends string>(
   keys: readonly Key[],
   source: string,
 ): Record<Key, boolean> {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return Object.fromEntries(keys.map((key) => [key, false])) as Record<
       Key,
       boolean
@@ -324,7 +325,11 @@ function validateBooleanCapabilities<const Key extends string>(
   if (!isRecord(value)) return malformed(source, value);
   const normalized = { ...value } as Record<string, unknown>;
   for (const key of keys) {
-    if (value[key] !== undefined && typeof value[key] !== "boolean") {
+    if (
+      value[key] !== undefined &&
+      value[key] !== null &&
+      typeof value[key] !== "boolean"
+    ) {
       return malformed(source, value);
     }
     normalized[key] = value[key] === true;
@@ -336,7 +341,7 @@ function validateRecordCapability(
   value: unknown,
   source: string,
 ): Record<string, unknown> {
-  if (value === undefined) return {};
+  if (value === undefined || value === null) return {};
   if (!isRecord(value)) return malformed(source, value);
   return value;
 }
@@ -450,6 +455,7 @@ function validateSetConfigOptionResult(
 }
 
 function validateAuthenticateResult(value: unknown): AcpAuthenticateResult {
+  if (value === null) return {};
   if (!isRecord(value) || !optionalMeta(value._meta)) {
     return malformed("authenticate result", value);
   }

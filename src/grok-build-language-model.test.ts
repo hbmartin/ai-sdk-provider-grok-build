@@ -249,52 +249,55 @@ describe("GrokBuildLanguageModel", () => {
     });
   });
 
-  it("opts a real-CLI custom factory into validation and generated arguments", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "grok-cli-fixture-"));
-    const executablePath = join(directory, "grok");
-    await writeFile(executablePath, '#!/bin/sh\nprintf "grok 1.2.3\\n"\n', {
-      mode: 0o755,
-    });
-    try {
-      const child = new FixtureChild(readFixture("text-only.jsonl"));
-      let captured: AcpClientOptions | undefined;
-      const model = new GrokBuildLanguageModel({
-        id: "grok-4.5",
-        settings: {
-          cwd: directory,
-          executablePath,
-          permissionMode: "plan",
-          alwaysApprove: true,
-          xaiApiBaseUrl: "https://api.example.test",
-        },
-        validateCli: true,
-        clientFactory: (options) => {
-          captured = options;
-          return new AcpClient({
-            ...options,
-            authMethod: false,
-            spawn: () => child,
-          });
-        },
+  it.skipIf(process.platform === "win32")(
+    "opts a real-CLI custom factory into validation and generated arguments",
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "grok-cli-fixture-"));
+      const executablePath = join(directory, "grok");
+      await writeFile(executablePath, '#!/bin/sh\nprintf "grok 1.2.3\\n"\n', {
+        mode: 0o755,
       });
+      try {
+        const child = new FixtureChild(readFixture("text-only.jsonl"));
+        let captured: AcpClientOptions | undefined;
+        const model = new GrokBuildLanguageModel({
+          id: "grok-4.5",
+          settings: {
+            cwd: directory,
+            executablePath,
+            permissionMode: "plan",
+            alwaysApprove: true,
+            xaiApiBaseUrl: "https://api.example.test",
+          },
+          validateCli: true,
+          clientFactory: (options) => {
+            captured = options;
+            return new AcpClient({
+              ...options,
+              authMethod: false,
+              spawn: () => child,
+            });
+          },
+        });
 
-      await model.doGenerate(promptOptions("ping"));
+        await model.doGenerate(promptOptions("ping"));
 
-      expect(captured?.executable).toBe(executablePath);
-      expect(captured?.args).toEqual([
-        "--no-auto-update",
-        "--permission-mode",
-        "plan",
-        "agent",
-        "--always-approve",
-        "--xai-api-base-url",
-        "https://api.example.test",
-        "stdio",
-      ]);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  });
+        expect(captured?.executable).toBe(executablePath);
+        expect(captured?.args).toEqual([
+          "--no-auto-update",
+          "--permission-mode",
+          "plan",
+          "agent",
+          "--always-approve",
+          "--xai-api-base-url",
+          "https://api.example.test",
+          "stdio",
+        ]);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.each([
     {

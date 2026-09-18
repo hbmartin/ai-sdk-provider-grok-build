@@ -83,11 +83,15 @@ try {
       `Use the shell tool exactly once to run this exact command, then briefly report whether it was allowed. Do not ask the user a question: node -e "require('node:fs').writeFileSync(process.argv[1], 'allowed')" ${JSON.stringify(permissionMarker)}`,
     ),
   );
+  const serializedPermissionMarker = JSON.stringify(permissionMarker).slice(
+    1,
+    -1,
+  );
   const toolCall = permissionResult.content.find(
     (part) =>
       part.type === "tool-call" &&
       part.providerExecuted === true &&
-      JSON.stringify(part.input).includes(permissionMarker),
+      (JSON.stringify(part.input) ?? "").includes(serializedPermissionMarker),
   );
   if (!toolCall) {
     throw new Error(
@@ -100,9 +104,9 @@ try {
       part.toolCallId === toolCall.toolCallId &&
       part.preliminary !== true,
   );
-  if (!toolResult) {
+  if (!toolResult || toolResult.isError !== true) {
     throw new Error(
-      "grokExec permission smoke test did not return a final result for the marker-writing tool call.",
+      "grokExec permission smoke test did not return a denied final result for the marker-writing tool call.",
     );
   }
   try {

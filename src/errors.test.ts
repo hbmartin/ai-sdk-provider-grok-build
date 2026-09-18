@@ -173,6 +173,7 @@ describe("mapGrokExecError", () => {
     "AuthRequired",
     "AuthorizationRequired",
     "Unauthorized",
+    "Unauthenticated",
     "HTTP 401 unauthorized",
     "not logged in",
     "not signed in",
@@ -191,11 +192,29 @@ describe("mapGrokExecError", () => {
   });
 
   it.each([
+    "2026-07-13T03:48:09Z ERROR Not signed in",
+    "2026-07-13T03:48:09.123456+00:00 [grok::auth] WARN Unauthenticated",
+    "2026-07-13T03:48:09Z ERROR [grok::auth] Not signed in",
+    "[worker-7] FATAL: Authentication required",
+    "DEBUG AuthorizationRequired",
+  ])("normalizes logging prefixes before auth matching: %s", (diagnostic) => {
+    const mapped = mapGrokExecError(
+      new GrokCliError("Grok CLI exited with code 7", {
+        code: "GROK_CLI_PROCESS_EXIT",
+        exitCode: 7,
+        stderr: diagnostic,
+      }),
+    );
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it.each([
     "artifact was not signed",
     "authentication metadata was included in the response",
     "request field XAI_API_KEY was redacted",
     "rate limit reached while validating an API key field",
     "tool could not sign the generated artifact",
+    "2026-07-13T03:48:09Z INFO artifact was not signed",
   ])(
     "keeps generic credential-related text as a process failure: %s",
     (text) => {

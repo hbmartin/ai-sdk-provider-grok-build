@@ -8,9 +8,11 @@ class HoldingChild extends EventEmitter implements AcpChildProcess {
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
+  readonly killSignals: Array<NodeJS.Signals | number | undefined> = [];
   private exited = false;
 
   kill(signal?: NodeJS.Signals | number): boolean {
+    this.killSignals.push(signal);
     if (!this.exited) {
       this.exited = true;
       this.stdout.end();
@@ -40,6 +42,14 @@ class InitializeChild extends HoldingChild {
         if (request.method === "initialize") {
           this.stdout.write(
             `${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`,
+          );
+        } else if (request.method === "session/new") {
+          this.stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: request.id,
+              result: { sessionId: "pool-session" },
+            })}\n`,
           );
         }
         newline = buffer.indexOf("\n");
@@ -159,6 +169,37 @@ describe("AcpClientPool", () => {
     expect(() => pool.acquire({ executable: "grok" })).toThrow(
       "provider is closed",
     );
+  });
+
+  it("closes after a provisional EPIPE blocks an active session write", async () => {
+    const child = new InitializeChild({
+      protocolVersion: 1,
+      agentCapabilities: {},
+      authMethods: [],
+    });
+    const pool = new AcpClientPool();
+    const client = pool.acquire({
+      authMethod: false,
+      cancelGraceMs: 10,
+      spawn: () => child,
+    });
+    const session = await client.newSession({
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    vi.spyOn(child.stdin, "write").mockImplementationOnce(() => {
+      throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    });
+    const prompt = client.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "wait" }],
+    });
+    const rejection = expect(prompt).rejects.toMatchObject({ code: "EPIPE" });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    await expect(pool.close()).resolves.toBeUndefined();
+    await rejection;
+    expect(child.killSignals).toEqual(["SIGTERM"]);
   });
 
   it("evicts the least-recently-used idle client at capacity", async () => {

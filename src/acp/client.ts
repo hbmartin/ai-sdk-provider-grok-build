@@ -186,6 +186,8 @@ interface PendingRequest {
 
 interface PendingPermission {
   sessionId: string;
+  cancelled: boolean;
+  cancellation: Promise<AcpRequestPermissionResult>;
   cancel(): void;
 }
 
@@ -487,21 +489,13 @@ export class AcpClient {
         signal,
       );
     } catch (error) {
-      if (
-        signal?.aborted ||
-        (error instanceof Error && error.name === "AbortError")
-      )
-        throw error;
-      if (
-        error instanceof AcpProtocolError &&
-        !(error instanceof AcpJsonRpcError)
-      ) {
-        throw error;
+      if (error instanceof AcpJsonRpcError) {
+        throw new AcpAuthenticationError(
+          `Grok authentication with method '${methodId}' failed. Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY as an alternative.`,
+          { cause: error, stderr: this.stderr, code: "AUTHENTICATION_FAILED" },
+        );
       }
-      throw new AcpAuthenticationError(
-        `Grok authentication with method '${methodId}' failed. Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY as an alternative.`,
-        { cause: error, stderr: this.stderr, code: "AUTHENTICATION_FAILED" },
-      );
+      throw error;
     }
   }
 
@@ -764,6 +758,9 @@ export class AcpClient {
 
     this.shutdownRequested = true;
     this.clearProvisionalStdinFailureTimer();
+    if (this.provisionalStdinFailure) {
+      this.resolveTerminalFailure?.(this.provisionalStdinFailure);
+    }
     this.cancelPendingPermissions();
     if (this.state === "running") {
       const sessionIds = [...this.activeSessions];
@@ -914,7 +911,13 @@ export class AcpClient {
         );
       }
     });
-    this.child.on("error", (error) => this.fail(this.createSpawnError(error)));
+    this.child.on("error", (error) => {
+      this.fail(
+        this.child?.pid === undefined
+          ? this.createSpawnError(error)
+          : this.createRuntimeProcessError(error),
+      );
+    });
     this.child.on("exit", (code, signal) => {
       this.childExited = true;
       this.clearProvisionalStdinFailureTimer();
@@ -928,8 +931,7 @@ export class AcpClient {
     code: number | null,
     signal: NodeJS.Signals | null,
   ): Promise<void> {
-    await Promise.all([this.stdoutEndPromise, this.stderrEndPromise]);
-    await this.readQueue;
+    await this.waitForProcessOutputDrain();
     if (
       this.state === "disposed" ||
       this.state === "exited" ||
@@ -938,17 +940,19 @@ export class AcpClient {
       return;
     if (this.readFailure) {
       const readFailure = this.readFailure;
+      const protocolError = new AcpProtocolError(readFailure.message, {
+        cause: readFailure,
+        code:
+          readFailure instanceof AcpError ? readFailure.code : "PROTOCOL_ERROR",
+        data: readFailure instanceof AcpError ? readFailure.data : undefined,
+        stderr: this.stderr,
+        exitCode: code,
+        signal,
+      });
       this.fail(
-        new AcpProtocolError(readFailure.message, {
-          cause: readFailure,
-          code:
-            readFailure instanceof AcpError
-              ? readFailure.code
-              : "PROTOCOL_ERROR",
-          data: readFailure instanceof AcpError ? readFailure.data : undefined,
+        new AcpProcessExitError(code, signal, {
+          cause: protocolError,
           stderr: this.stderr,
-          exitCode: code,
-          signal,
         }),
       );
       return;
@@ -958,6 +962,19 @@ export class AcpClient {
         stderr: this.stderr,
       }),
     );
+  }
+
+  private async waitForProcessOutputDrain(): Promise<void> {
+    const drained = Promise.all([
+      this.stdoutEndPromise,
+      this.stderrEndPromise,
+    ]).then(async () => await this.readQueue);
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.terminateGraceMs);
+    });
+    await Promise.race([drained, deadline]);
+    if (timer) clearTimeout(timer);
   }
 
   private createSpawnError(error: unknown): AcpSpawnError {
@@ -985,6 +1002,18 @@ export class AcpClient {
       {
         cause: error,
         code: nodeError.code ?? "STDIN_WRITE_FAILED",
+        stderr: this.stderr,
+      },
+    );
+  }
+
+  private createRuntimeProcessError(error: unknown): AcpError {
+    const nodeError = error as NodeJS.ErrnoException;
+    return new AcpError(
+      `Grok ACP process emitted an error: ${errorMessage(error)}`,
+      {
+        cause: error,
+        code: nodeError.code ?? "PROCESS_ERROR",
         stderr: this.stderr,
       },
     );
@@ -1206,18 +1235,23 @@ export class AcpClient {
     }
   }
 
-  private async handleAgentRequest(request: JsonRpcRequest): Promise<void> {
+  private async handleAgentRequest(
+    request: JsonRpcRequest,
+    pendingPermission?: PendingPermission,
+  ): Promise<void> {
     const customHandler = this.requestHandlers.get(request.method);
     let response: object;
     try {
       let result: unknown;
-      if (customHandler) {
-        result = await customHandler(request.params);
-      } else if (request.method === "session/request_permission") {
+      if (request.method === "session/request_permission") {
         result = await this.handlePermissionRequest(
           request.id,
           request.params as AcpRequestPermissionParams,
+          pendingPermission,
+          customHandler,
         );
+      } else if (customHandler) {
+        result = await customHandler(request.params);
       } else if (request.method === "fs/read_text_file") {
         result = await this.handleReadTextFile(
           request.params as AcpReadTextFileParams,
@@ -1260,6 +1294,13 @@ export class AcpClient {
 
   private enqueueAgentRequest(request: JsonRpcRequest): void {
     const params = isRecord(request.params) ? request.params : undefined;
+    const pendingPermission =
+      request.method === "session/request_permission"
+        ? this.registerPendingPermission(
+            request.id,
+            typeof params?.sessionId === "string" ? params.sessionId : "",
+          )
+        : undefined;
     const key =
       typeof params?.sessionId === "string" && params.sessionId.length > 0
         ? params.sessionId
@@ -1267,7 +1308,9 @@ export class AcpClient {
     const previous = this.agentRequestQueues.get(key);
     const task = (previous ?? Promise.resolve())
       .catch(() => undefined)
-      .then(async () => await this.handleAgentRequest(request));
+      .then(
+        async () => await this.handleAgentRequest(request, pendingPermission),
+      );
     const tail = task.then(
       () => undefined,
       () => undefined,
@@ -1283,6 +1326,12 @@ export class AcpClient {
       }
     });
     void tail.finally(() => {
+      if (
+        pendingPermission &&
+        this.pendingPermissions.get(request.id) === pendingPermission
+      ) {
+        this.pendingPermissions.delete(request.id);
+      }
       if (this.agentRequestQueues.get(key) === tail) {
         this.agentRequestQueues.delete(key);
       }
@@ -1292,25 +1341,54 @@ export class AcpClient {
   private async handlePermissionRequest(
     id: JsonRpcId,
     request: AcpRequestPermissionParams,
+    pendingPermission: PendingPermission | undefined,
+    customHandler: ((params: unknown) => unknown) | undefined,
   ): Promise<AcpRequestPermissionResult> {
-    let cancel!: () => void;
-    const cancelled = new Promise<AcpRequestPermissionResult>((resolve) => {
-      cancel = () => resolve({ outcome: { outcome: "cancelled" } });
-    });
-    this.pendingPermissions.set(id, { sessionId: request.sessionId, cancel });
+    const pending =
+      pendingPermission ??
+      this.registerPendingPermission(id, request.sessionId);
 
     try {
-      const decision = this.onPermissionRequest
-        ? Promise.resolve(this.onPermissionRequest(request)).then((result) =>
-            this.validatePermissionResult(request, result),
-          )
-        : this.permissionMode === "bypassPermissions" || this.alwaysApprove
-          ? Promise.resolve(this.selectAllowOption(request))
-          : Promise.reject(this.defaultPermissionError(request));
-      return await Promise.race([decision, cancelled]);
+      if (pending.cancelled) return await pending.cancellation;
+      const decision = customHandler
+        ? Promise.resolve(customHandler(request))
+        : this.onPermissionRequest
+          ? Promise.resolve(this.onPermissionRequest(request)).then((result) =>
+              this.validatePermissionResult(request, result),
+            )
+          : this.permissionMode === "bypassPermissions" || this.alwaysApprove
+            ? Promise.resolve(this.selectAllowOption(request))
+            : Promise.reject(this.defaultPermissionError(request));
+      return (await Promise.race([
+        decision,
+        pending.cancellation,
+      ])) as AcpRequestPermissionResult;
     } finally {
-      this.pendingPermissions.delete(id);
+      if (this.pendingPermissions.get(id) === pending) {
+        this.pendingPermissions.delete(id);
+      }
     }
+  }
+
+  private registerPendingPermission(
+    id: JsonRpcId,
+    sessionId: string,
+  ): PendingPermission {
+    let resolveCancellation!: (result: AcpRequestPermissionResult) => void;
+    const pending: PendingPermission = {
+      sessionId,
+      cancelled: false,
+      cancellation: new Promise((resolve) => {
+        resolveCancellation = resolve;
+      }),
+      cancel: () => {
+        if (pending.cancelled) return;
+        pending.cancelled = true;
+        resolveCancellation({ outcome: { outcome: "cancelled" } });
+      },
+    };
+    this.pendingPermissions.set(id, pending);
+    return pending;
   }
 
   private selectAllowOption(
@@ -1426,7 +1504,10 @@ export class AcpClient {
   }
 
   private async resolveStdinFailure(error: AcpError): Promise<Error> {
-    if (!this.isTerminalStdinFailure(error)) return error;
+    if (!this.isTerminalStdinFailure(error)) {
+      this.fail(error);
+      return this.lastFailure ?? error;
+    }
     if (this.state !== "running" || this.shutdownRequested) {
       return this.lastFailure ?? error;
     }
