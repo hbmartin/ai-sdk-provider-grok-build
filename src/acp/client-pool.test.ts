@@ -203,6 +203,54 @@ describe("AcpClientPool", () => {
     await pool.close();
   });
 
+  it("does not evict a client while an agent request handler is running", async () => {
+    const child = new InitializeChild({ protocolVersion: 1 });
+    const pool = new AcpClientPool({ maxClients: 1 });
+    const client = pool.acquire({
+      authMethod: false,
+      cwd: "/one",
+      spawn: () => child,
+    });
+    await client.initialize();
+    let releaseHandler!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseHandler = resolve;
+    });
+    let handlerStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      handlerStarted = resolve;
+    });
+    client.registerRequestHandler("fs/write_text_file", async () => {
+      handlerStarted();
+      await held;
+      return null;
+    });
+    child.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "write-held",
+        method: "fs/write_text_file",
+        params: {
+          sessionId: "session-held",
+          path: "/fixture/file.txt",
+          content: "held",
+        },
+      })}\n`,
+    );
+    await started;
+
+    expect(client.isIdle).toBe(false);
+    expect(() => pool.acquire({ cwd: "/two" })).toThrowError(
+      expect.objectContaining({ code: "POOL_CAPACITY_EXCEEDED" }),
+    );
+
+    releaseHandler();
+    await vi.waitFor(() => expect(client.isIdle).toBe(true));
+    const replacement = pool.acquire({ cwd: "/two" });
+    expect(replacement).not.toBe(client);
+    await pool.close();
+  });
+
   it("handles and drains detached disposal failures", async () => {
     const pool = new AcpClientPool({ maxClients: 1 });
     const first = pool.acquire({ cwd: "/one" });

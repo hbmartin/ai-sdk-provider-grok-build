@@ -471,6 +471,31 @@ describe("GrokExecLanguageModel", () => {
     expect(result.content).toContainEqual({ type: "text", text: "fallback" });
   });
 
+  it("serializes an explicit null result when no legacy text is present", async () => {
+    const { model } = fixtureModel(
+      JSON.stringify({ result: null, stopReason: "EndTurn" }),
+    );
+    const result = await model.doGenerate(
+      callOptions("json", {
+        responseFormat: { type: "json", schema: { type: "null" } },
+      }),
+    );
+
+    expect(result.content).toContainEqual({ type: "text", text: "null" });
+  });
+
+  it("rejects structured wrappers with no generated payload", async () => {
+    const { model } = fixtureModel(JSON.stringify({ stopReason: "EndTurn" }));
+
+    await expect(
+      model.doGenerate(
+        callOptions("json", {
+          responseFormat: { type: "json", schema: { type: "null" } },
+        }),
+      ),
+    ).rejects.toThrow("omitted the generated JSON payload");
+  });
+
   it("preserves an explicit null structured output", async () => {
     const { model } = fixtureModel(
       JSON.stringify({

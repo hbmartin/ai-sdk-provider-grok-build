@@ -167,6 +167,53 @@ describe("mapGrokExecError", () => {
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
   });
 
+  it.each([
+    "Authentication required",
+    "Login is required",
+    "AuthRequired",
+    "AuthorizationRequired",
+    "Unauthorized",
+    "HTTP 401 unauthorized",
+    "not logged in",
+    "not signed in",
+    "missing XAI_API_KEY",
+    "XAI_API_KEY is invalid",
+    "expired api key",
+  ])("recognizes the known authentication diagnostic %s", (diagnostic) => {
+    const mapped = mapGrokExecError(
+      new GrokCliError("Grok CLI exited with code 7", {
+        code: "GROK_CLI_PROCESS_EXIT",
+        exitCode: 7,
+        stderr: diagnostic,
+      }),
+    );
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it.each([
+    "artifact was not signed",
+    "authentication metadata was included in the response",
+    "request field XAI_API_KEY was redacted",
+    "rate limit reached while validating an API key field",
+    "tool could not sign the generated artifact",
+  ])(
+    "keeps generic credential-related text as a process failure: %s",
+    (text) => {
+      const mapped = mapGrokExecError(
+        new GrokCliError("Grok CLI exited with code 7", {
+          code: "GROK_CLI_PROCESS_EXIT",
+          exitCode: 7,
+          stderr: text,
+        }),
+      );
+      expect(mapped).toBeInstanceOf(APICallError);
+      expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+      expect(mapped).toMatchObject({
+        data: { exitCode: 7, stderr: text },
+      });
+    },
+  );
+
   it("retries only pre-dispatch spawn failures", () => {
     expect(
       mapGrokExecError(

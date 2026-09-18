@@ -3,6 +3,7 @@ import { isRecord } from "../type-guards.js";
 import { AcpProtocolError } from "./errors.js";
 import type {
   AcpAgentCapabilities,
+  AcpAuthenticateResult,
   AcpAuthMethod,
   AcpConfigBooleanOption,
   AcpConfigOption,
@@ -15,6 +16,7 @@ import type {
   AcpLoadSessionResult,
   AcpModelInfo,
   AcpModelState,
+  AcpPromptResult,
   AcpReasoningEffort,
   AcpRequestMap,
   AcpSessionResult,
@@ -46,15 +48,20 @@ function validateReasoningEffort(
 ): AcpReasoningEffort {
   if (
     !isRecord(value) ||
-    !nonEmptyString(value.id) ||
     !nonEmptyString(value.value) ||
-    !nonEmptyString(value.label) ||
+    (value.id !== undefined && !nonEmptyString(value.id)) ||
+    (value.label !== undefined && !nonEmptyString(value.label)) ||
     !optionalString(value.description) ||
     (value.default !== undefined && typeof value.default !== "boolean")
   ) {
     return malformed(source, value);
   }
-  return value as unknown as AcpReasoningEffort;
+  return {
+    ...value,
+    id: value.id ?? value.value,
+    value: value.value,
+    label: value.label ?? value.value,
+  } as AcpReasoningEffort;
 }
 
 function validateModelInfo(value: unknown, source: string): AcpModelInfo {
@@ -233,6 +240,7 @@ function validateImplementation(
 }
 
 function validateAuthMethods(value: unknown, source: string): AcpAuthMethod[] {
+  if (value === undefined) return [];
   if (!Array.isArray(value)) return malformed(source, value);
   return value.map((method, index) => {
     if (
@@ -252,10 +260,85 @@ function validateAgentCapabilities(
   value: unknown,
   source: string,
 ): AcpAgentCapabilities {
-  if (!isRecord(value) || typeof value.loadSession !== "boolean") {
+  if (value === undefined) {
+    return {
+      loadSession: false,
+      promptCapabilities: {
+        image: false,
+        audio: false,
+        embeddedContext: false,
+      },
+      mcpCapabilities: { http: false, sse: false },
+      sessionCapabilities: {},
+      auth: {},
+    };
+  }
+  if (
+    !isRecord(value) ||
+    (value.loadSession !== undefined &&
+      typeof value.loadSession !== "boolean") ||
+    !optionalMeta(value._meta)
+  ) {
     return malformed(source, value);
   }
-  return value as unknown as AcpAgentCapabilities;
+
+  const promptCapabilities = validateBooleanCapabilities(
+    value.promptCapabilities,
+    ["image", "audio", "embeddedContext"],
+    `${source} prompt capabilities`,
+  );
+  const mcpCapabilities = validateBooleanCapabilities(
+    value.mcpCapabilities,
+    ["http", "sse"],
+    `${source} MCP capabilities`,
+  );
+  const sessionCapabilities = validateRecordCapability(
+    value.sessionCapabilities,
+    `${source} session capabilities`,
+  );
+  const auth = validateRecordCapability(
+    value.auth,
+    `${source} authentication capabilities`,
+  );
+  return {
+    ...value,
+    loadSession: value.loadSession === true,
+    promptCapabilities,
+    mcpCapabilities,
+    sessionCapabilities,
+    auth,
+  } as AcpAgentCapabilities;
+}
+
+function validateBooleanCapabilities<const Key extends string>(
+  value: unknown,
+  keys: readonly Key[],
+  source: string,
+): Record<Key, boolean> {
+  if (value === undefined) {
+    return Object.fromEntries(keys.map((key) => [key, false])) as Record<
+      Key,
+      boolean
+    >;
+  }
+  if (!isRecord(value)) return malformed(source, value);
+  const normalized = { ...value } as Record<string, unknown>;
+  for (const key of keys) {
+    if (value[key] !== undefined && typeof value[key] !== "boolean") {
+      return malformed(source, value);
+    }
+    normalized[key] = value[key] === true;
+  }
+  return normalized as Record<Key, boolean>;
+}
+
+function validateRecordCapability(
+  value: unknown,
+  source: string,
+): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) return malformed(source, value);
+  return value;
 }
 
 function validateInitializeResult(value: unknown): AcpInitializeResult {
@@ -366,6 +449,28 @@ function validateSetConfigOptionResult(
   } as AcpSetConfigOptionResult;
 }
 
+function validateAuthenticateResult(value: unknown): AcpAuthenticateResult {
+  if (!isRecord(value) || !optionalMeta(value._meta)) {
+    return malformed("authenticate result", value);
+  }
+  return value as AcpAuthenticateResult;
+}
+
+function validatePromptResult(value: unknown): AcpPromptResult {
+  if (
+    !isRecord(value) ||
+    !nonEmptyString(value.stopReason) ||
+    !optionalString(value.userMessageId) ||
+    !optionalMeta(value._meta) ||
+    (value.usage !== undefined &&
+      value.usage !== null &&
+      !isRecord(value.usage))
+  ) {
+    return malformed("session/prompt result", value);
+  }
+  return value as unknown as AcpPromptResult;
+}
+
 export function validateAcpResponse<Method extends keyof AcpRequestMap>(
   method: Method,
   value: unknown,
@@ -373,6 +478,10 @@ export function validateAcpResponse<Method extends keyof AcpRequestMap>(
   switch (method) {
     case "initialize":
       return validateInitializeResult(value) as AcpRequestMap[Method]["result"];
+    case "authenticate":
+      return validateAuthenticateResult(
+        value,
+      ) as AcpRequestMap[Method]["result"];
     case "session/new":
       return validateSessionResult(
         value,
@@ -383,6 +492,8 @@ export function validateAcpResponse<Method extends keyof AcpRequestMap>(
       return validateLoadSessionResult(
         value,
       ) as AcpRequestMap[Method]["result"];
+    case "session/prompt":
+      return validatePromptResult(value) as AcpRequestMap[Method]["result"];
     case "session/set_config_option":
       return validateSetConfigOptionResult(
         value,

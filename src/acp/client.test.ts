@@ -934,6 +934,10 @@ describe("AcpClient failures", () => {
     expect(client.failure?.message).toContain(
       "Could not find Grok Build executable '/missing/grok'",
     );
+    child.stdin.destroy();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(client.failure).toBeInstanceOf(AcpSpawnError);
+    await expect(client.dispose()).resolves.toBeUndefined();
   });
 
   it("fails initialization on a malformed JSON line", async () => {
@@ -970,6 +974,58 @@ describe("AcpClient failures", () => {
     await expect(client.initialize()).rejects.toMatchObject({ code: "EPIPE" });
     expect(client.isUsable).toBe(false);
     await client.dispose();
+  });
+
+  it("prefers process-exit context when EPIPE is followed by child exit", async () => {
+    const pipeError = Object.assign(new Error("write EPIPE"), {
+      code: "EPIPE",
+    });
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(pipeError);
+      },
+    });
+    const child = new CustomStdinChild(stdin);
+    const client = new AcpClient({ spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit("exit", 9, null);
+    child.stdout.end();
+    child.stderr.end("complete crash output\n");
+
+    await expect(pending).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      code: "PROCESS_EXIT",
+      exitCode: 9,
+      stderr: "complete crash output\n",
+    });
+    expect(client.failure).toMatchObject({ code: "PROCESS_EXIT" });
+  });
+
+  it("ignores stdin errors emitted after the child exit event", async () => {
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const child = new CustomStdinChild(stdin);
+    const client = new AcpClient({ spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    child.emit("exit", 4, null);
+    stdin.emit(
+      "error",
+      Object.assign(new Error("late EPIPE"), { code: "EPIPE" }),
+    );
+    child.stdout.end();
+    child.stderr.end("exit detail\n");
+
+    await expect(pending).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      exitCode: 4,
+      stderr: "exit detail\n",
+    });
+    expect(client.failure).toMatchObject({ code: "PROCESS_EXIT" });
   });
 
   it("rejects writes immediately when stdin is already destroyed", async () => {
@@ -1166,6 +1222,46 @@ describe("AcpClient failures", () => {
     await client.dispose();
   });
 
+  it("reports malformed prompt and authentication results as protocol errors", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "authenticate",
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ spawn: () => child });
+    const authentication = client.authenticate();
+    await new Promise((resolve) => setImmediate(resolve));
+    const authenticateRequest = child.requests.find(
+      (message) => "method" in message && message.method === "authenticate",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: authenticateRequest.id,
+      result: null,
+    });
+    await expect(authentication).rejects.toBeInstanceOf(AcpProtocolError);
+
+    const session = await client.newSession({
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    const prompt = client.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "test" }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const promptRequest = child.requests.find(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: promptRequest.id,
+      result: null,
+    });
+    await expect(prompt).rejects.toBeInstanceOf(AcpProtocolError);
+    expect(client.isUsable).toBe(true);
+    await client.dispose();
+  });
+
   it("includes stderr when the agent exits before emitting any stdout", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "initialize",
@@ -1236,8 +1332,30 @@ describe("AcpClient failures", () => {
     });
     child.emit("exit", 0, null);
     child.stdout.end();
+    child.stderr.end();
 
     await expect(pending).resolves.toMatchObject({ stopReason: "end_turn" });
+  });
+
+  it("preserves malformed buffered output as a protocol error with exit context", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "initialize",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    child.sendRaw('{"jsonrpc":"2.0",not-json}\n');
+    child.stderr.write("parser crash detail\n");
+    child.emit("exit", 12, null);
+    child.stdout.end();
+    child.stderr.end();
+
+    await expect(pending).rejects.toMatchObject({
+      name: "AcpProtocolError",
+      code: "PROTOCOL_ERROR",
+      exitCode: 12,
+      stderr: "parser crash detail\n",
+    });
   });
 
   it("bounds shutdown and escalates from cancellation through SIGKILL", async () => {
@@ -1302,7 +1420,7 @@ describe("AcpClient failures", () => {
 });
 
 describe("AcpClient agent requests", () => {
-  it("serializes later inbound messages behind a permission decision", async () => {
+  it("continues another session while a permission decision is pending", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/prompt",
     ]);
@@ -1367,8 +1485,8 @@ describe("AcpClient agent requests", () => {
       promptSettled = true;
     });
     await new Promise((resolve) => setImmediate(resolve));
-    expect(promptSettled).toBe(false);
-    expect(updates).toEqual([]);
+    expect(promptSettled).toBe(true);
+    expect(updates).toEqual(["agent_message_chunk"]);
     expect(
       child.requests.some(
         (message) =>
@@ -1377,11 +1495,10 @@ describe("AcpClient agent requests", () => {
     ).toBe(false);
     expect(client.isIdle).toBe(false);
 
+    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
     decidePermission({
       outcome: { outcome: "selected", optionId: "allow" },
     });
-    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
-    expect(updates).toEqual(["agent_message_chunk"]);
     await vi.waitFor(() =>
       expect(child.requests).toContainEqual({
         jsonrpc: "2.0",
@@ -1468,6 +1585,7 @@ describe("AcpClient agent requests", () => {
     }
     await new Promise((resolve) => setImmediate(resolve));
     expect(started).toEqual(["first"]);
+    expect(client.isIdle).toBe(false);
 
     releaseFirst();
     await vi.waitFor(() =>
@@ -1488,6 +1606,53 @@ describe("AcpClient agent requests", () => {
     expect(
       responses.map((response) => ("id" in response ? response.id : null)),
     ).toEqual(["write-first", "write-second"]);
+    await vi.waitFor(() => expect(client.isIdle).toBe(true));
+    await client.dispose();
+  });
+
+  it("reports process exit without waiting for a hung file handler", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    let handlerStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      handlerStarted = resolve;
+    });
+    const client = new AcpClient({
+      authMethod: false,
+      spawn: () => child,
+      fileSystem: {
+        readTextFile: async () => {
+          handlerStarted();
+          return await new Promise(() => undefined);
+        },
+      },
+    });
+    const session = await client.newSession({
+      cwd: "/fixture",
+      mcpServers: [],
+    });
+    const prompt = client.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "wait" }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    child.send({
+      jsonrpc: "2.0",
+      id: "hung-read",
+      method: "fs/read_text_file",
+      params: {
+        sessionId: session.sessionId,
+        path: "/fixture/hung.txt",
+      },
+    });
+    await started;
+    child.failWithStderr("agent exited while handler was pending\n", 17);
+
+    await expect(prompt).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      exitCode: 17,
+    });
     await client.dispose();
   });
 

@@ -26,10 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pool identity now uses effective process and callback options; active generation leases prevent live clients from being evicted, and `close()` drains rejected detached disposals.
 - Initialization/session extension notifications are captured before session creation and filtered to their owning session, while Windows PATH lookup continues past script shims to native executables.
 - Metadata-only headless tool updates after a final result are ignored, while regressive pending/in-progress updates still fail; CI uses least-privilege tokens with commit-pinned actions.
-- ACP agent requests are processed in arrival order, stdin failures cannot crash or strand the host, and consumer update failures remain isolated from prompt success.
-- ACP response validation now lives at the low-level client boundary, accepts grouped/boolean/future configuration options, validates reasoning metadata, and redacts malformed payloads.
-- Authentication is recognized from structured-output stderr, and pre-dispatch JSON-RPC retries are limited to internal error `-32603`; authentication, missing resources, cancellation, and post-dispatch failures are not retried.
-- Per-call `dangerouslySkipPermissions: false` overrides provider defaults, custom client factories retain ownership of ACP arguments, and legacy `result: null` wrappers fall back to valid `text`.
+- ACP agent requests are FIFO within each session while independent sessions continue concurrently. In-flight handlers keep pooled clients active, process exit does not wait for hung handlers, and consumer update failures remain isolated from prompt success.
+- Stdin pipe failures now defer to process-exit diagnostics, spawn failures cannot be overwritten by close artifacts, and malformed buffered output retains protocol details plus exit context.
+- ACP response validation now lives at the low-level client boundary, normalizes omitted protocol defaults and reasoning fields, validates prompt/authenticate results, accepts grouped/boolean/future configuration options, and redacts malformed payloads.
+- Authentication is recognized only from known stderr diagnostics, and pre-dispatch JSON-RPC retries are limited to internal error `-32603`; authentication, missing resources, cancellation, and post-dispatch failures are not retried.
+- Per-call `dangerouslySkipPermissions: false` overrides only that provider default. Custom client factories retain ownership of ACP arguments unless they opt into `validateCli`, and explicit null structured results are preserved while valid legacy text remains supported.
 
 ## [1.1.0] - 2026-09-16
 

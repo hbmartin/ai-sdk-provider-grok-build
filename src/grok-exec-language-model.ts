@@ -38,6 +38,7 @@ import { GrokBuildV4StreamEmitter } from "./map-v4-events.js";
 import { mapGrokBuildUsage, grokBuildProviderMetadata } from "./map-usage.js";
 import type { NormalizedCompletionMetadata } from "./normalized-usage.js";
 import { redactSensitiveData } from "./redact.js";
+import { isRecord } from "./type-guards.js";
 import {
   grokExecProviderOptionsSchema,
   validateGrokBuildModelId,
@@ -699,12 +700,12 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
         cause,
       });
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (!isRecord(parsed)) {
       throw new AcpProtocolError(
         "Grok structured output must be a JSON object wrapper.",
       );
     }
-    const wrapper = parsed as Record<string, unknown>;
+    const wrapper = parsed;
     const stopReason =
       typeof wrapper.stopReason === "string"
         ? wrapper.stopReason
@@ -723,7 +724,11 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
       ? Object.hasOwn(wrapper, "structuredOutput")
         ? wrapper.structuredOutput
         : wrapper.structured_output
-      : (wrapper.result ?? wrapper.text);
+      : Object.hasOwn(wrapper, "result")
+        ? wrapper.result === null && typeof wrapper.text === "string"
+          ? wrapper.text
+          : wrapper.result
+        : wrapper.text;
     if (value === undefined) {
       throw new AcpProtocolError(
         "Grok structured output omitted the generated JSON payload.",
@@ -760,10 +765,7 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
           : typeof wrapper.request_id === "string"
             ? wrapper.request_id
             : undefined,
-      usage:
-        wrapper.usage && typeof wrapper.usage === "object"
-          ? (wrapper.usage as Record<string, unknown>)
-          : undefined,
+      usage: isRecord(wrapper.usage) ? wrapper.usage : undefined,
       modelUsage: wrapper.modelUsage ?? wrapper.model_usage,
     };
   }

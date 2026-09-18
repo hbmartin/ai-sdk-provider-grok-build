@@ -45,8 +45,29 @@ export function createGrokBuildAuthenticationError(
   return new LoadAPIKeyError({ message });
 }
 
-const AUTHENTICATION_FAILURE =
-  /\b(?:login|unauthorized|authentication|authenticate|authrequired|authorizationrequired)\b|not\s+(?:logged|signed)(?:\s+in)?|api[_\s-]?key|\b401\b/i;
+const AUTHENTICATION_FAILURE_DIAGNOSTICS = [
+  /^(?:error:\s*)?(?:authrequired|authorizationrequired)\b/i,
+  /^(?:error:\s*)?(?:authentication|login)\s+(?:is\s+)?required\b/i,
+  /^(?:error:\s*)?unauthorized\b/i,
+  /^(?:error:\s*)?(?:http(?:\s+status)?\s*)?401\b/i,
+  /^(?:error:\s*)?not\s+(?:logged\s+in|signed\s+in)\b/i,
+  /^(?:error:\s*)?(?:missing|invalid|expired)\s+(?:xai[_\s-]?)?api[_\s-]?key\b/i,
+  /^(?:error:\s*)?(?:xai[_\s-]?)?api[_\s-]?key\s+(?:is\s+)?(?:missing|invalid|expired)\b/i,
+];
+
+function containsAuthenticationFailureDiagnostic(
+  ...sources: string[]
+): boolean {
+  return sources
+    .flatMap((source) => source.split(/[\r\n\u2028\u2029]+|;\s+/))
+    .map((diagnostic) => diagnostic.trim())
+    .filter(Boolean)
+    .some((diagnostic) =>
+      AUTHENTICATION_FAILURE_DIAGNOSTICS.some((pattern) =>
+        pattern.test(diagnostic),
+      ),
+    );
+}
 
 export function mapAcpError(
   error: unknown,
@@ -121,7 +142,7 @@ export function mapGrokExecError(
     ["GROK_CLI_HEADLESS_ERROR", "GROK_CLI_PROCESS_EXIT"].includes(
       cliError.code,
     ) &&
-    AUTHENTICATION_FAILURE.test(`${message}\n${cliError.stderr ?? ""}`);
+    containsAuthenticationFailureDiagnostic(message, cliError.stderr ?? "");
   if (authenticationFailure) {
     return createGrokBuildAuthenticationError(message);
   }

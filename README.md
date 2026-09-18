@@ -179,7 +179,7 @@ const result = await generateText({
 
 ACP options include `model`, `reasoningEffort`, `session`, `permissionMode`, `mcpServers`, `maxTurns`, `includeExtensionEvents`, `alwaysApprove`, and `dangerouslySkipPermissions`.
 
-Call-level permission booleans use explicit precedence, so `dangerouslySkipPermissions: false` disables a provider-level `true` for that call.
+Call-level permission booleans use explicit precedence, so `dangerouslySkipPermissions: false` disables only a provider-level dangerous bypass for that call. It does not reset an independently configured `permissionMode` or `alwaysApprove` value.
 
 Exec options override its flag settings and session controls. `session.resume` and `session.continue` are mutually exclusive; `session.fork` requires one of them; `session.id` creates a new ID or names a fork:
 
@@ -226,7 +226,7 @@ Raw ACP/headless events, tool inputs/outputs, usage, model catalogs, and extensi
 
 See [examples](examples/README.md), [session continuity](docs/session-continuity.md), [known limitations](LIMITATIONS.md), and the fixture-backed [gap analysis](GAP_ANALYSIS.md).
 
-The root export includes `AcpClient` and its protocol/process types as a supported low-level surface. Its idempotent `acquireLease()` method keeps a client non-idle across a multi-request lifecycle and is intended primarily for pooled integrations. Consumer update and extension callbacks are observational: exceptions are isolated from protocol correlation and prompt success. When constructing `GrokBuildLanguageModel` with a custom `clientFactory`, generated ACP `args` are omitted so the wrapper retains ownership of its command line; built-in providers still supply their complete Grok arguments. `embeddingModel()` and `imageModel()` throw `NoSuchModelError`; other non-language provider factories are not implemented.
+The root export includes `AcpClient` and its protocol/process types as a supported low-level surface. Its idempotent `acquireLease()` method keeps a client non-idle across a multi-request lifecycle and is intended primarily for pooled integrations. Consumer update and extension callbacks are observational: exceptions are isolated from protocol correlation and prompt success. When constructing `GrokBuildLanguageModel` with a custom `clientFactory`, generated ACP `args` are omitted so the wrapper retains ownership of its command line. Such a factory must translate process-level permission settings into its own command line: client-side `permissionMode` and `alwaysApprove` control ACP permission responses but do not put the child CLI into plan mode. Real-CLI factories can opt into the built-in command resolution, version validation, and generated arguments with `validateCli: true`; built-in providers enable that path automatically. `embeddingModel()` and `imageModel()` throw `NoSuchModelError`; other non-language provider factories are not implemented.
 
 ## License
 

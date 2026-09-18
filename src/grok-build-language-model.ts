@@ -55,7 +55,7 @@ export interface GrokBuildLanguageModelOptions {
   clientFactory?: AcpClientFactory;
   /** Internal: pooled providers retain clients after each call. */
   disposeClient?: boolean;
-  /** Internal: custom factories can opt into real CLI resolution/version checks. */
+  /** Opt a custom real-CLI factory into built-in resolution, validation, and arguments. */
   validateCli?: boolean;
 }
 
@@ -547,16 +547,8 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
     let unregisterExtension = (): void => undefined;
     const handleExtension = (event: AcpExtensionNotification): void => {
       if (!includeRawChunks && !includeExtensionEvents) return;
-      const params =
-        event.params && typeof event.params === "object"
-          ? (event.params as Record<string, unknown>)
-          : undefined;
-      const meta =
-        params?._meta &&
-        typeof params._meta === "object" &&
-        !Array.isArray(params._meta)
-          ? (params._meta as Record<string, unknown>)
-          : undefined;
+      const params = isRecord(event.params) ? event.params : undefined;
+      const meta = isRecord(params?._meta) ? params._meta : undefined;
       if (meta?.isReplay === true) return;
       if (
         activeSessionId !== undefined &&

@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type {
   LanguageModelV4CallOptions,
@@ -246,6 +249,53 @@ describe("GrokBuildLanguageModel", () => {
     });
   });
 
+  it("opts a real-CLI custom factory into validation and generated arguments", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "grok-cli-fixture-"));
+    const executablePath = join(directory, "grok");
+    await writeFile(executablePath, '#!/bin/sh\nprintf "grok 1.2.3\\n"\n', {
+      mode: 0o755,
+    });
+    try {
+      const child = new FixtureChild(readFixture("text-only.jsonl"));
+      let captured: AcpClientOptions | undefined;
+      const model = new GrokBuildLanguageModel({
+        id: "grok-4.5",
+        settings: {
+          cwd: directory,
+          executablePath,
+          permissionMode: "plan",
+          alwaysApprove: true,
+          xaiApiBaseUrl: "https://api.example.test",
+        },
+        validateCli: true,
+        clientFactory: (options) => {
+          captured = options;
+          return new AcpClient({
+            ...options,
+            authMethod: false,
+            spawn: () => child,
+          });
+        },
+      });
+
+      await model.doGenerate(promptOptions("ping"));
+
+      expect(captured?.executable).toBe(executablePath);
+      expect(captured?.args).toEqual([
+        "--no-auto-update",
+        "--permission-mode",
+        "plan",
+        "agent",
+        "--always-approve",
+        "--xai-api-base-url",
+        "https://api.example.test",
+        "stdio",
+      ]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     {
       providerValue: undefined,
@@ -297,6 +347,41 @@ describe("GrokBuildLanguageModel", () => {
       expect(captured?.args).toBeUndefined();
     },
   );
+
+  it("keeps permission mode and approval independent from a false dangerous override", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    let captured: AcpClientOptions | undefined;
+    const model = new GrokBuildLanguageModel({
+      id: "grok-4.5",
+      settings: {
+        cwd: "/fixture",
+        dangerouslySkipPermissions: true,
+        permissionMode: "plan",
+        alwaysApprove: true,
+      },
+      clientFactory: (options) => {
+        captured = options;
+        return new AcpClient({
+          ...options,
+          authMethod: false,
+          spawn: () => child,
+        });
+      },
+    });
+
+    await model.doGenerate(
+      promptOptions("ping", {
+        providerOptions: {
+          "grok-build": { dangerouslySkipPermissions: false },
+        },
+      }),
+    );
+
+    expect(captured).toMatchObject({
+      permissionMode: "plan",
+      alwaysApprove: true,
+    });
+  });
 
   it("maps the captured ACP tool lifecycle into a complete V4 stream", async () => {
     const { model } = fixtureModel("tool-use.jsonl", true);

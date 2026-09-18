@@ -84,11 +84,14 @@ try {
     ),
   );
   const toolCall = permissionResult.content.find(
-    (part) => part.type === "tool-call" && part.providerExecuted === true,
+    (part) =>
+      part.type === "tool-call" &&
+      part.providerExecuted === true &&
+      JSON.stringify(part.input).includes(permissionMarker),
   );
   if (!toolCall) {
     throw new Error(
-      "grokExec permission smoke test did not emit a provider-executed tool call.",
+      "grokExec permission smoke test did not emit the marker-writing tool call.",
     );
   }
   const toolResult = permissionResult.content.find(
@@ -97,9 +100,9 @@ try {
       part.toolCallId === toolCall.toolCallId &&
       part.preliminary !== true,
   );
-  if (!toolResult || toolResult.isError !== true) {
+  if (!toolResult) {
     throw new Error(
-      "grokExec permission smoke test did not return a final denied tool result.",
+      "grokExec permission smoke test did not return a final result for the marker-writing tool call.",
     );
   }
   try {
