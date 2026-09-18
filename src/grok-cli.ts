@@ -9,6 +9,7 @@ import {
   resolve,
 } from "node:path";
 import { createRequire } from "node:module";
+import { abortError, waitAbortably } from "./abort.js";
 import { GrokCliError } from "./errors.js";
 
 export type GrokCommandSource = "explicit" | "package" | "path" | "npx";
@@ -36,6 +37,7 @@ const versionChecks = new Map<string, Promise<string>>();
 const DEFAULT_VERSION_TIMEOUT_MS = 30_000;
 const VERSION_TERMINATE_GRACE_MS = 500;
 const VERSION_KILL_GRACE_MS = 250;
+const GROK_CLI_ABORT_MESSAGE = "The operation was aborted.";
 
 async function executable(path: string): Promise<boolean> {
   try {
@@ -179,6 +181,11 @@ function collectVersion(
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const timeoutMs = options.timeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
+    const timeoutFailure = (): GrokCliError =>
+      new GrokCliError(
+        `Grok CLI version check timed out after ${String(timeoutMs)}ms.`,
+        { code: "GROK_CLI_VERSION_CHECK_TIMEOUT", stderr },
+      );
     const finish = (callback: () => void): void => {
       if (settled) return;
       settled = true;
@@ -195,14 +202,7 @@ function collectVersion(
         if (!settled) child.kill("SIGKILL");
       }, VERSION_TERMINATE_GRACE_MS);
       settleTimer = setTimeout(() => {
-        finish(() =>
-          reject(
-            new GrokCliError(
-              `Grok CLI version check timed out after ${String(timeoutMs)}ms.`,
-              { code: "GROK_CLI_VERSION_CHECK_TIMEOUT", stderr },
-            ),
-          ),
-        );
+        finish(() => reject(timeoutFailure()));
       }, VERSION_TERMINATE_GRACE_MS + VERSION_KILL_GRACE_MS);
     }, timeoutMs);
     child.stdout.on("data", (chunk: Buffer | string) => {
@@ -224,14 +224,7 @@ function collectVersion(
     );
     child.once("close", (exitCode) => {
       if (timedOut) {
-        finish(() =>
-          reject(
-            new GrokCliError(
-              `Grok CLI version check timed out after ${String(timeoutMs)}ms.`,
-              { code: "GROK_CLI_VERSION_CHECK_TIMEOUT", stderr },
-            ),
-          ),
-        );
+        finish(() => reject(timeoutFailure()));
         return;
       }
       if (exitCode !== 0) {
@@ -276,34 +269,13 @@ function collectVersion(
   });
 }
 
-function abortError(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
-  const error = new Error("The operation was aborted.");
-  error.name = "AbortError";
-  return error;
-}
-
-async function waitAbortably<T>(
-  promise: Promise<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  if (!signal) return await promise;
-  if (signal.aborted) throw abortError(signal);
-  return await new Promise<T>((resolveValue, reject) => {
-    const onAbort = (): void => reject(abortError(signal));
-    signal.addEventListener("abort", onAbort, { once: true });
-    void promise.then(resolveValue, reject).finally(() => {
-      signal.removeEventListener("abort", onAbort);
-    });
-  });
-}
-
 /** Validate a resolved command once per process-affecting command identity. */
 export async function ensureGrokCliVersion(
   command: ResolvedGrokCommand,
   options: GrokVersionCheckOptions = {},
 ): Promise<string> {
-  if (options.signal?.aborted) throw abortError(options.signal);
+  if (options.signal?.aborted)
+    throw abortError(options.signal, GROK_CLI_ABORT_MESSAGE);
   assertSupportedLauncher(command.command);
   const timeoutMs = options.timeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
   const key = JSON.stringify([
@@ -323,7 +295,7 @@ export async function ensureGrokCliVersion(
     versionChecks.set(key, check);
     void check.catch(() => versionChecks.delete(key));
   }
-  return await waitAbortably(check, options.signal);
+  return await waitAbortably(check, options.signal, GROK_CLI_ABORT_MESSAGE);
 }
 
 export function clearGrokVersionCacheForTests(): void {

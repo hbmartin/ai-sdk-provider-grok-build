@@ -57,6 +57,26 @@ describe("mapAcpError", () => {
     });
   });
 
+  it.each([
+    { rpcCode: -32001, postDispatch: false, retryable: true },
+    { rpcCode: -32700, postDispatch: false, retryable: false },
+    { rpcCode: -32601, postDispatch: false, retryable: false },
+    { rpcCode: -32001, postDispatch: true, retryable: false },
+  ])(
+    "maps JSON-RPC code $rpcCode with postDispatch=$postDispatch",
+    ({ rpcCode, postDispatch, retryable }) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError("initialize", {
+          code: rpcCode,
+          message: "fixture failure",
+        }),
+        undefined,
+        { postDispatch },
+      );
+      expect(mapped).toMatchObject({ isRetryable: retryable });
+    },
+  );
+
   it("maps mid-prompt exits as non-retryable and retains stderr", () => {
     const mapped = mapAcpError(
       new AcpProcessExitError(9, null, { stderr: "agent crashed\n" }),
@@ -118,6 +138,39 @@ describe("mapGrokExecError", () => {
         }),
       ),
     ).toBeInstanceOf(APICallError);
+  });
+
+  it("does not infer authentication from process-exit stderr", () => {
+    const failure = new GrokCliError("Grok CLI exited with code 7", {
+      code: "GROK_CLI_PROCESS_EXIT",
+      exitCode: 7,
+      stderr: "login required: configure API_KEY",
+    });
+    const mapped = mapGrokExecError(failure, { modelId: "grok-4.6" });
+
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toMatchObject({
+      cause: failure,
+      isRetryable: false,
+      requestBodyValues: { modelId: "grok-4.6" },
+      data: {
+        code: "GROK_CLI_PROCESS_EXIT",
+        exitCode: 7,
+        stderr: "login required: configure API_KEY",
+      },
+    });
+  });
+
+  it("does not infer authentication from headless stderr alone", () => {
+    const mapped = mapGrokExecError(
+      new GrokCliError("tool service unavailable", {
+        code: "GROK_CLI_HEADLESS_ERROR",
+        stderr: "not signed in",
+      }),
+    );
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
   });
 
   it("retries only pre-dispatch spawn failures", () => {

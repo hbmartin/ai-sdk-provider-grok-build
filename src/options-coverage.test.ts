@@ -3,6 +3,8 @@ import {
   grokBuildProviderOptionsSchema,
   grokBuildSettingsSchema,
   grokExecSettingsSchema,
+  mergeGrokBuildSettings,
+  mergeGrokExecSettings,
   type GrokBuildProviderOptions,
 } from "./settings.js";
 
@@ -144,5 +146,42 @@ describe("Grok 1.x enum and session validation", () => {
     expect(
       grokExecSettingsSchema.safeParse({ allowPackageBin: false }).success,
     ).toBe(true);
+  });
+});
+
+describe("settings merge semantics", () => {
+  it("keeps top-level and nested defaults when overrides are undefined", () => {
+    expect(
+      mergeGrokBuildSettings(
+        {
+          cwd: "/default",
+          permissionMode: "plan",
+          timeouts: { requestMs: 1_000, terminateGraceMs: 50 },
+        },
+        {
+          cwd: undefined,
+          permissionMode: undefined,
+          timeouts: { requestMs: undefined, promptMs: 2_000 },
+        },
+      ),
+    ).toMatchObject({
+      cwd: "/default",
+      permissionMode: "plan",
+      timeouts: {
+        requestMs: 1_000,
+        promptMs: 2_000,
+        terminateGraceMs: 50,
+      },
+    });
+  });
+
+  it("preserves undefined environment entries as intentional unsets", () => {
+    const merged = mergeGrokExecSettings(
+      { env: { KEEP: "yes", REMOVE: "inherited" } },
+      { env: { REMOVE: undefined } },
+    );
+
+    expect(merged.env).toEqual({ KEEP: "yes", REMOVE: undefined });
+    expect(Object.hasOwn(merged.env ?? {}, "REMOVE")).toBe(true);
   });
 });

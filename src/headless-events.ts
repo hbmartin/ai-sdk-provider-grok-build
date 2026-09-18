@@ -159,6 +159,13 @@ export class HeadlessEventNormalizer {
         );
       }
       const status = stringField(value, "status");
+      if (tracked.finalEmitted) {
+        if (status === "completed" || status === "failed") return events;
+        throw new AcpProtocolError(
+          `Grok tool update '${id}' arrived after its final result.`,
+          { data: raw },
+        );
+      }
       if (status === undefined) return events;
       if (!["pending", "in_progress", "completed", "failed"].includes(status)) {
         throw new AcpProtocolError(
@@ -167,13 +174,6 @@ export class HeadlessEventNormalizer {
         );
       }
       const final = status === "completed" || status === "failed";
-      if (tracked.finalEmitted) {
-        if (final) return events;
-        throw new AcpProtocolError(
-          `Grok tool update '${id}' arrived after its final result.`,
-          { data: raw },
-        );
-      }
       if (final) tracked.finalEmitted = true;
       const result =
         redactSensitiveData(

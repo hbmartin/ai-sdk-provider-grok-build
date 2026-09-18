@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
+import { abortError, waitAbortably } from "../abort.js";
 import {
   AcpAuthenticationError,
   AcpError,
@@ -50,6 +51,7 @@ const DEFAULT_STDERR_LIMIT = 32_768;
 const CANCEL_GRACE_MS = 250;
 const TERMINATE_GRACE_MS = 500;
 const KILL_GRACE_MS = 250;
+const ACP_ABORT_MESSAGE = "The ACP operation was aborted.";
 
 export type PermissionMode =
   | "default"
@@ -251,28 +253,6 @@ export function resolveAcpClientOptions(
   };
 }
 
-function abortReason(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
-  const error = new Error("The ACP operation was aborted.");
-  error.name = "AbortError";
-  return error;
-}
-
-async function waitAbortably<T>(
-  promise: Promise<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  if (!signal) return await promise;
-  if (signal.aborted) throw abortReason(signal);
-  return await new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(abortReason(signal));
-    signal.addEventListener("abort", onAbort, { once: true });
-    void promise.then(resolve, reject).finally(() => {
-      signal.removeEventListener("abort", onAbort);
-    });
-  });
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -319,6 +299,7 @@ export class AcpClient {
   private readonly activeSessions = new Set<string>();
   private readonly sessionQueues = new Map<string, Promise<void>>();
   private readonly pendingPermissions = new Map<JsonRpcId, PendingPermission>();
+  private readonly agentRequestTasks = new Set<Promise<void>>();
   private writeQueue: Promise<void> = Promise.resolve();
   private readQueue: Promise<void> = Promise.resolve();
   private initializePromise?: Promise<AcpInitializeResult>;
@@ -384,7 +365,8 @@ export class AcpClient {
       this.pending.size === 0 &&
       this.activeSessions.size === 0 &&
       this.sessionQueues.size === 0 &&
-      this.pendingPermissions.size === 0
+      this.pendingPermissions.size === 0 &&
+      this.agentRequestTasks.size === 0
     );
   }
 
@@ -429,7 +411,7 @@ export class AcpClient {
   }
 
   async initialize(signal?: AbortSignal): Promise<AcpInitializeResult> {
-    if (signal?.aborted) throw abortReason(signal);
+    if (signal?.aborted) throw abortError(signal, ACP_ABORT_MESSAGE);
     if (!this.isUsable) {
       throw (
         this.lastFailure ??
@@ -440,7 +422,11 @@ export class AcpClient {
     }
     if (this.initialized) return this.initialized;
     if (this.initializePromise) {
-      return await waitAbortably(this.initializePromise, signal);
+      return await waitAbortably(
+        this.initializePromise,
+        signal,
+        ACP_ABORT_MESSAGE,
+      );
     }
 
     this.initializePromise = this.initializeInternal()
@@ -451,7 +437,11 @@ export class AcpClient {
       .finally(() => {
         this.initializePromise = undefined;
       });
-    return await waitAbortably(this.initializePromise, signal);
+    return await waitAbortably(
+      this.initializePromise,
+      signal,
+      ACP_ABORT_MESSAGE,
+    );
   }
 
   async authenticate(
@@ -505,7 +495,7 @@ export class AcpClient {
     signal?: AbortSignal,
   ): Promise<void> {
     await this.initialize(signal);
-    if (signal?.aborted) throw abortReason(signal);
+    if (signal?.aborted) throw abortError(signal, ACP_ABORT_MESSAGE);
     await this.writeMessage({ jsonrpc: "2.0", method, params });
   }
 
@@ -592,7 +582,7 @@ export class AcpClient {
     const queued = (previous ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
-        if (signal?.aborted) throw abortReason(signal);
+        if (signal?.aborted) throw abortError(signal, ACP_ABORT_MESSAGE);
         return await operation();
       });
     const tail = queued.then(
@@ -605,7 +595,7 @@ export class AcpClient {
         this.sessionQueues.delete(sessionId);
       }
     });
-    return await waitAbortably(queued, signal);
+    return await waitAbortably(queued, signal, ACP_ABORT_MESSAGE);
   }
 
   private async promptInternal(
@@ -614,7 +604,7 @@ export class AcpClient {
   ): Promise<AcpPromptOutcome> {
     await this.initialize(options.signal);
     const signal = options.signal;
-    if (signal?.aborted) throw abortReason(signal);
+    if (signal?.aborted) throw abortError(signal, ACP_ABORT_MESSAGE);
 
     const handler = options.onUpdate;
     this.activeSessions.add(params.sessionId);
@@ -916,7 +906,8 @@ export class AcpClient {
     signal?: AbortSignal,
   ): Promise<AcpRequestMap[Method]["result"]> {
     this.start();
-    if (signal?.aborted) return Promise.reject(abortReason(signal));
+    if (signal?.aborted)
+      return Promise.reject(abortError(signal, ACP_ABORT_MESSAGE));
     const id = this.nextId++;
 
     return new Promise<AcpRequestMap[Method]["result"]>((resolve, reject) => {
@@ -933,7 +924,7 @@ export class AcpClient {
         clearTimeout(pending.timer);
         this.pending.delete(id);
         pending.cleanup();
-        reject(abortReason(signal as AbortSignal));
+        reject(abortError(signal as AbortSignal, ACP_ABORT_MESSAGE));
       };
       signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -1014,7 +1005,7 @@ export class AcpClient {
       );
     }
     if ("id" in record) {
-      await this.handleAgentRequest(record as unknown as JsonRpcRequest);
+      this.dispatchAgentRequest(record as unknown as JsonRpcRequest);
       return;
     }
     await this.handleNotification(
@@ -1054,7 +1045,9 @@ export class AcpClient {
       await this.invokeSafely(this.onUpdate, params);
       const handlers = this.promptHandlers.get(params.sessionId);
       if (handlers) {
-        for (const handler of handlers) await handler(params);
+        for (const handler of handlers) {
+          await this.invokeSafely(handler, params);
+        }
       }
       return;
     }
@@ -1075,8 +1068,17 @@ export class AcpClient {
     }
   }
 
+  private dispatchAgentRequest(request: JsonRpcRequest): void {
+    const task = this.handleAgentRequest(request);
+    this.agentRequestTasks.add(task);
+    void task
+      .catch((error: unknown) => this.fail(error))
+      .finally(() => this.agentRequestTasks.delete(task));
+  }
+
   private async handleAgentRequest(request: JsonRpcRequest): Promise<void> {
     const customHandler = this.requestHandlers.get(request.method);
+    let response: object;
     try {
       let result: unknown;
       if (customHandler) {
@@ -1102,14 +1104,14 @@ export class AcpClient {
           },
         );
       }
-      await this.writeMessage({
+      response = {
         jsonrpc: "2.0",
         id: request.id,
         result: result ?? null,
-      });
+      };
     } catch (error) {
       const protocolError = error instanceof AcpError ? error : undefined;
-      await this.writeMessage({
+      response = {
         jsonrpc: "2.0",
         id: request.id,
         error: {
@@ -1121,8 +1123,9 @@ export class AcpClient {
                 : -32603,
           message: errorMessage(error),
         },
-      });
+      };
     }
+    await this.writeMessage(response);
   }
 
   private async handlePermissionRequest(

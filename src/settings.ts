@@ -5,6 +5,7 @@ import type {
   PermissionMode,
 } from "./acp/client.js";
 import type { AcpMcpServer } from "./acp/protocol.js";
+import { mergeDefined } from "./merge-defined.js";
 
 export interface GrokBuildLogger {
   debug(message: string): void;
@@ -366,14 +367,14 @@ function mergeProcessSettings<T extends GrokProcessSettings>(
   base: T,
   override: T,
 ): T {
+  const merged = mergeDefined(base, override);
   return {
-    ...base,
-    ...override,
+    ...merged,
     env:
       base.env || override.env ? { ...base.env, ...override.env } : undefined,
     timeouts:
       base.timeouts || override.timeouts
-        ? { ...base.timeouts, ...override.timeouts }
+        ? mergeDefined(base.timeouts ?? {}, override.timeouts ?? {})
         : undefined,
   };
 }

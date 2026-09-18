@@ -44,6 +44,6 @@ Windows requires a native Grok executable through `PATH` or `executablePath`. PA
 
 ## Permissions and environment
 
-Binary trust is separate from tool permission policy. The provider always supplies `--permission-mode`: headless `grokExec` defaults to `dontAsk`, while ACP defaults to `default` because it has a permission-response channel. The selected Grok process still receives the configured `cwd` and environment and may execute provider-owned tools. Limit secrets in `env`, scope `cwd`, configure sandbox and tool rules, and avoid `alwaysApprove` or `dangerouslySkipPermissions` outside an isolated environment.
+Binary trust is separate from tool permission policy. Every ordinary invocation supplies `--permission-mode`: headless `grokExec` defaults to `dontAsk`, while ACP defaults to `default` because it has a permission-response channel. Dangerous bypass supersedes the ordinary permission-mode and approval flags. The selected Grok process still receives the configured `cwd` and environment and may execute provider-owned tools. Limit secrets in `env`, scope `cwd`, configure sandbox and tool rules, and avoid `alwaysApprove` or `dangerouslySkipPermissions` outside an isolated environment.
 
 Version failures are typed so applications can distinguish missing binaries, unsupported Windows launchers, timeouts, unsupported versions, and unrecognized output. Prompt failures after dispatch are non-retryable because the process may already have changed external state.

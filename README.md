@@ -102,7 +102,7 @@ for await (const part of result.fullStream) {
 }
 ```
 
-Every mode passes `--permission-mode` explicitly, so ambient user or repository settings cannot silently substitute another mode. `grokExec` defaults to `"dontAsk"` because its child has no interactive input channel; ACP defaults to `"default"` because it can answer permission requests. `alwaysApprove` and `dangerouslySkipPermissions` must be explicit.
+Every ordinary invocation passes `--permission-mode` explicitly, so ambient user or repository settings cannot silently substitute another mode. `grokExec` defaults to `"dontAsk"` because its child has no interactive input channel; ACP defaults to `"default"` because it can answer permission requests. `alwaysApprove` and `dangerouslySkipPermissions` must be explicit; dangerous bypass supersedes the ordinary permission-mode and approval flags.
 
 ## Structured output
 

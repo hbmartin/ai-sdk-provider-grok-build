@@ -377,6 +377,23 @@ describe("GrokExecLanguageModel", () => {
     expect(efforts.slice(2).sort()).toEqual(["low", "xhigh"]);
   });
 
+  it("does not erase configured defaults with undefined call options", async () => {
+    const { model, args } = fixtureModel(`${textToolFixture}\n`, {
+      permissionMode: "plan",
+      maxTurns: 3,
+    });
+    await model.doGenerate(
+      callOptions("defaults", {
+        providerOptions: {
+          "grok-build": { permissionMode: undefined, maxTurns: undefined },
+        },
+      }),
+    );
+
+    expect(args[args.indexOf("--permission-mode") + 1]).toBe("plan");
+    expect(args[args.indexOf("--max-turns") + 1]).toBe("3");
+  });
+
   it.each([
     {
       session: { id: "00000000-0000-4000-8000-000000000201" },
@@ -439,6 +456,19 @@ describe("GrokExecLanguageModel", () => {
       text: '{"value":"fixture@example.com"}',
     });
     expect(result.warnings).toEqual([]);
+  });
+
+  it("preserves a legacy structured result whose value is null", async () => {
+    const { model } = fixtureModel(
+      JSON.stringify({ result: null, text: "fallback", stopReason: "EndTurn" }),
+    );
+    const result = await model.doGenerate(
+      callOptions("json", {
+        responseFormat: { type: "json", schema: { type: "null" } },
+      }),
+    );
+
+    expect(result.content).toContainEqual({ type: "text", text: "null" });
   });
 
   it("warns for schema-less JSON without claiming constrained decoding", async () => {

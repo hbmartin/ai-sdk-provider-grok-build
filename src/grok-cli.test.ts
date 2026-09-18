@@ -196,11 +196,15 @@ describe("Grok CLI resolution", () => {
     const command = await nodeScript(
       directory,
       "hung-version",
-      "setInterval(() => undefined, 1000)",
+      "process.stderr.write('still waiting'); setInterval(() => undefined, 1000)",
     );
     await expect(
-      ensureGrokCliVersion(command, { timeoutMs: 10 }),
-    ).rejects.toMatchObject({ code: "GROK_CLI_VERSION_CHECK_TIMEOUT" });
+      ensureGrokCliVersion(command, { timeoutMs: 500 }),
+    ).rejects.toMatchObject({
+      code: "GROK_CLI_VERSION_CHECK_TIMEOUT",
+      message: "Grok CLI version check timed out after 500ms.",
+      stderr: "still waiting",
+    });
   });
 
   it("isolates one caller aborting a shared version check", async () => {

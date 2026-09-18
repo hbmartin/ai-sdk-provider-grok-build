@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prompt timeouts now cancel or terminate their active work before releasing resources, and missing terminal records/non-zero exits are non-retryable.
 - Pool identity now uses effective process and callback options; active generation leases prevent live clients from being evicted, and `close()` drains rejected detached disposals.
 - Initialization/session extension notifications are captured before session creation and filtered to their owning session, while Windows PATH lookup continues past script shims to native executables.
+- Headless tool streams now reject status-less progress after a final result, and CI uses least-privilege tokens with commit-pinned actions.
+- Pooled ACP clients now isolate consumer update failures by generation and continue processing other sessions while permission decisions are pending.
+- Error mapping preserves non-authentication process-exit diagnostics, JSON-RPC retryability excludes deterministic protocol errors, and malformed model/configuration payloads produce redacted protocol errors.
+- Explicitly undefined overrides no longer erase provider defaults, and legacy structured `result: null` payloads are preserved.
 
 ## [1.1.0] - 2026-09-16
 

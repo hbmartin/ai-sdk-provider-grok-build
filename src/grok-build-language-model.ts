@@ -33,6 +33,7 @@ import {
 } from "./normalized-usage.js";
 import { grokBuildProviderMetadata, mapGrokBuildUsage } from "./map-usage.js";
 import { GrokBuildV4StreamEmitter } from "./map-v4-events.js";
+import { redactSensitiveData } from "./redact.js";
 import {
   grokBuildProviderOptionsSchema,
   type GrokBuildLogger,
@@ -89,6 +90,80 @@ function currentReasoningEffort(
   )?._meta?.reasoningEffort;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function malformedAcpPayload(source: string, value: unknown): never {
+  throw new AcpProtocolError(`Grok returned malformed ${source}.`, {
+    data: redactSensitiveData(value),
+  });
+}
+
+function validateModelState(
+  value: unknown,
+  source: string,
+): AcpModelState | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !isRecord(value) ||
+    typeof value.currentModelId !== "string" ||
+    value.currentModelId.trim().length === 0 ||
+    !Array.isArray(value.availableModels)
+  ) {
+    return malformedAcpPayload(source, value);
+  }
+  for (const model of value.availableModels) {
+    if (
+      !isRecord(model) ||
+      typeof model.modelId !== "string" ||
+      model.modelId.trim().length === 0 ||
+      typeof model.name !== "string" ||
+      model.name.trim().length === 0
+    ) {
+      return malformedAcpPayload(source, value);
+    }
+  }
+  return value as unknown as AcpModelState;
+}
+
+function validateConfigOptions(
+  value: unknown,
+  source: string,
+  required = false,
+): AcpConfigOption[] | undefined {
+  if (value === undefined && !required) return undefined;
+  if (!Array.isArray(value)) return malformedAcpPayload(source, value);
+  for (const option of value) {
+    if (
+      !isRecord(option) ||
+      typeof option.id !== "string" ||
+      option.id.trim().length === 0 ||
+      typeof option.type !== "string" ||
+      option.type.trim().length === 0 ||
+      (Object.hasOwn(option, "currentValue") &&
+        (typeof option.currentValue !== "string" ||
+          option.currentValue.trim().length === 0))
+    ) {
+      return malformedAcpPayload(source, value);
+    }
+    const choices = option.options;
+    if (choices !== undefined && !Array.isArray(choices)) {
+      return malformedAcpPayload(source, value);
+    }
+    for (const choice of choices ?? []) {
+      if (
+        !isRecord(choice) ||
+        typeof choice.value !== "string" ||
+        choice.value.trim().length === 0
+      ) {
+        return malformedAcpPayload(source, value);
+      }
+    }
+  }
+  return value as AcpConfigOption[];
+}
+
 function requestedReasoningEffort(
   options: LanguageModelV4CallOptions,
   providerOptions: GrokBuildProviderOptions | undefined,
@@ -122,13 +197,13 @@ export function buildAcpCommandArgs(
   return [
     ...prefixArgs,
     "--no-auto-update",
-    "--permission-mode",
-    options.permissionMode,
     ...(options.dangerouslySkipPermissions
       ? ["--dangerously-skip-permissions"]
-      : []),
+      : ["--permission-mode", options.permissionMode]),
     "agent",
-    ...(options.alwaysApprove ? ["--always-approve"] : []),
+    ...(options.alwaysApprove && !options.dangerouslySkipPermissions
+      ? ["--always-approve"]
+      : []),
     ...(options.xaiApiBaseUrl
       ? ["--xai-api-base-url", options.xaiApiBaseUrl]
       : []),
@@ -139,8 +214,16 @@ export function buildAcpCommandArgs(
 function sessionResultModels(
   result: AcpSessionResult | null | Record<string, never>,
 ): AcpModelState | undefined {
-  return result && "models" in result && result.models
-    ? result.models
+  return result && "models" in result
+    ? validateModelState(result.models, "session/load model state")
+    : undefined;
+}
+
+function sessionResultConfigOptions(
+  result: AcpSessionResult | null | Record<string, never>,
+): AcpConfigOption[] | undefined {
+  return result && "configOptions" in result
+    ? validateConfigOptions(result.configOptions, "session/load config options")
     : undefined;
 }
 
@@ -342,7 +425,15 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
             {
               signal: abortController.signal,
               timeoutMs: prepared.promptTimeoutMs,
-              onUpdate: (update) => emitter.emitUpdate(update),
+              onUpdate: (update) => {
+                try {
+                  emitter.emitUpdate(update);
+                } catch (error) {
+                  if (!abortController.signal.aborted) {
+                    abortController.abort(error);
+                  }
+                }
+              },
             },
           )
           .then((outcome) => {
@@ -481,19 +572,19 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
           "default");
     const alwaysApprove =
       providerOptions?.alwaysApprove ?? this.settings.alwaysApprove;
+    const dangerouslySkipPermissions = Boolean(
+      this.settings.dangerouslySkipPermissions ||
+      providerOptions?.dangerouslySkipPermissions,
+    );
+    const args = buildAcpCommandArgs(resolvedCommand?.prefixArgs ?? [], {
+      permissionMode,
+      dangerouslySkipPermissions,
+      alwaysApprove: Boolean(alwaysApprove),
+      xaiApiBaseUrl: this.settings.xaiApiBaseUrl,
+    });
     const client = this.clientFactory({
       executable: resolvedCommand?.command ?? this.settings.executablePath,
-      args: resolvedCommand
-        ? buildAcpCommandArgs(resolvedCommand.prefixArgs, {
-            permissionMode,
-            dangerouslySkipPermissions: Boolean(
-              this.settings.dangerouslySkipPermissions ||
-              providerOptions?.dangerouslySkipPermissions,
-            ),
-            alwaysApprove: Boolean(alwaysApprove),
-            xaiApiBaseUrl: this.settings.xaiApiBaseUrl,
-          })
-        : undefined,
+      args,
       cwd: this.settings.cwd,
       env,
       authMethod: authMethod === "api_key" ? false : authMethod,
@@ -554,6 +645,10 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
 
     try {
       const initialized = await client.initialize(signal);
+      const initializeModels = validateModelState(
+        initialized._meta?.modelState,
+        "initialize model state",
+      );
       const cwd = resolve(this.settings.cwd ?? process.cwd());
       const mcpServers = mergeMcpServers(
         this.settings.mcpServers,
@@ -580,10 +675,7 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
         sessionId = sourceSessionId;
         activeSessionId = sessionId;
         models = sessionResultModels(result);
-        configOptions =
-          result && "configOptions" in result
-            ? result.configOptions
-            : undefined;
+        configOptions = sessionResultConfigOptions(result);
         warnings.push({
           type: "compatibility",
           feature: "session load",
@@ -594,11 +686,14 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
         const result = await client.newSession({ cwd, mcpServers }, signal);
         sessionId = result.sessionId;
         activeSessionId = sessionId;
-        models = result.models;
-        configOptions = result.configOptions;
+        models = validateModelState(result.models, "session/new model state");
+        configOptions = validateConfigOptions(
+          result.configOptions,
+          "session/new config options",
+        );
       }
       discardOtherSessionExtensions();
-      models ??= initialized._meta?.modelState;
+      models ??= initializeModels;
 
       const requestedModel = providerOptions?.model ?? this.modelId;
       if (requestedModel !== "default") {
@@ -619,7 +714,11 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
             { sessionId, configId: "model", value: requestedModel },
             signal,
           );
-          configOptions = updated.configOptions;
+          configOptions = validateConfigOptions(
+            updated.configOptions,
+            "session/set_config_option config options",
+            true,
+          );
           if (
             configOption(configOptions, "model")?.currentValue !==
             requestedModel
@@ -649,7 +748,11 @@ export class GrokBuildLanguageModel implements LanguageModelV4 {
             { sessionId, configId: "reasoning_effort", value: effort },
             signal,
           );
-          configOptions = updated.configOptions;
+          configOptions = validateConfigOptions(
+            updated.configOptions,
+            "session/set_config_option config options",
+            true,
+          );
           if (
             configOption(configOptions, "reasoning_effort")?.currentValue !==
             effort

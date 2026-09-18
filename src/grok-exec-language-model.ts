@@ -30,6 +30,7 @@ import {
   type HeadlessTerminalEvent,
 } from "./headless-events.js";
 import { mapGrokBuildFinishReason } from "./map-finish-reason.js";
+import { mergeDefined } from "./merge-defined.js";
 import { resolveGrokLogger } from "./logger.js";
 import { mapGrokExecCallWarnings, mapGrokExecPrompt } from "./map-prompt.js";
 import { GrokBuildV4StreamEmitter } from "./map-v4-events.js";
@@ -166,7 +167,7 @@ function mergeProviderOptions(
   settings: GrokExecSettings,
   options: GrokExecProviderOptions | undefined,
 ): GrokExecSettings {
-  return { ...settings, ...options };
+  return mergeDefined(settings, options ?? {});
 }
 
 function requestedEffort(
@@ -728,7 +729,9 @@ export class GrokExecLanguageModel implements LanguageModelV4 {
       ? Object.hasOwn(wrapper, "structuredOutput")
         ? wrapper.structuredOutput
         : wrapper.structured_output
-      : (wrapper.result ?? wrapper.text);
+      : Object.hasOwn(wrapper, "result")
+        ? wrapper.result
+        : wrapper.text;
     if (value === undefined) {
       throw new AcpProtocolError(
         "Grok structured output omitted the generated JSON payload.",

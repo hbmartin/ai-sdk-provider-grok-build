@@ -7,6 +7,7 @@ import { AcpSpawnError } from "./errors.js";
 import type {
   AcpSessionUpdateParams,
   AcpMessageChunkUpdate,
+  AcpRequestPermissionResult,
   AcpToolCallProgressUpdate,
   AcpToolCallUpdate,
   JsonRpcRequest,
@@ -1006,6 +1007,90 @@ describe("AcpClient failures", () => {
 });
 
 describe("AcpClient agent requests", () => {
+  it("continues reading other sessions while a permission decision is pending", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    let decidePermission!: (result: AcpRequestPermissionResult) => void;
+    const updates: string[] = [];
+    const client = new AcpClient({
+      authMethod: false,
+      spawn: () => child,
+      onPermissionRequest: () =>
+        new Promise<AcpRequestPermissionResult>((resolve) => {
+          decidePermission = resolve;
+        }),
+    });
+    await client.initialize();
+    const prompt = client.prompt(
+      {
+        sessionId: "session-b",
+        prompt: [{ type: "text", text: "continue" }],
+      },
+      {
+        onUpdate: ({ update }) => {
+          updates.push(update.sessionUpdate);
+        },
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const promptRequest = child.requests.find(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest;
+
+    child.send({
+      jsonrpc: "2.0",
+      id: "permission-pending",
+      method: "session/request_permission",
+      params: {
+        sessionId: "session-a",
+        toolCall: { sessionUpdate: "tool_call_update", toolCallId: "call-a" },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+        ],
+      },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "session-b",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "still moving" },
+        },
+      },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: promptRequest.id,
+      result: { stopReason: "end_turn" },
+    });
+
+    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
+    expect(updates).toEqual(["agent_message_chunk"]);
+    expect(
+      child.requests.some(
+        (message) =>
+          !("method" in message) && message.id === "permission-pending",
+      ),
+    ).toBe(false);
+    expect(client.isIdle).toBe(false);
+
+    decidePermission({
+      outcome: { outcome: "selected", optionId: "allow" },
+    });
+    await vi.waitFor(() =>
+      expect(child.requests).toContainEqual({
+        jsonrpc: "2.0",
+        id: "permission-pending",
+        result: { outcome: { outcome: "selected", optionId: "allow" } },
+      }),
+    );
+    await vi.waitFor(() => expect(client.isIdle).toBe(true));
+    await client.dispose();
+  });
+
   it("selects an allow option only in bypassPermissions mode", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"));
     const client = new AcpClient({
@@ -1222,6 +1307,74 @@ describe("AcpClient prompt concurrency", () => {
       });
     }
     await Promise.all([first, second]);
+    await client.dispose();
+  });
+
+  it("keeps per-prompt update callback failures isolated", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    const healthyUpdates: string[] = [];
+    const failedHandler = client.prompt(
+      {
+        sessionId: "session-failed-handler",
+        prompt: [{ type: "text", text: "first" }],
+      },
+      {
+        onUpdate: () => {
+          throw new Error("consumer callback failed");
+        },
+      },
+    );
+    const healthy = client.prompt(
+      {
+        sessionId: "session-healthy-handler",
+        prompt: [{ type: "text", text: "second" }],
+      },
+      {
+        onUpdate: ({ update }) => {
+          healthyUpdates.push(update.sessionUpdate);
+        },
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const prompts = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    for (const sessionId of [
+      "session-failed-handler",
+      "session-healthy-handler",
+    ]) {
+      child.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: sessionId },
+          },
+        },
+      });
+      const prompt = prompts.find(
+        (request) =>
+          isRecord(request.params) && request.params.sessionId === sessionId,
+      );
+      child.send({
+        jsonrpc: "2.0",
+        id: prompt?.id,
+        result: { stopReason: "end_turn" },
+      });
+    }
+
+    await expect(Promise.all([failedHandler, healthy])).resolves.toHaveLength(
+      2,
+    );
+    expect(healthyUpdates).toEqual(["agent_message_chunk"]);
+    expect(client.failure).toBeUndefined();
+    expect(client.isUsable).toBe(true);
     await client.dispose();
   });
 });

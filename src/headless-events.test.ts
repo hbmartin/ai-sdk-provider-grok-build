@@ -130,6 +130,13 @@ describe("HeadlessEventNormalizer strictness", () => {
         status: "pending",
       }),
     ).toThrow("after its final result");
+    expect(() =>
+      normalizer.normalize({
+        type: "tool_call_update",
+        id: "call",
+        output: { progress: 100 },
+      }),
+    ).toThrow("after its final result");
   });
 
   it("fails completion when a tool call has no final result", () => {
