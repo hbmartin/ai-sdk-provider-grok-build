@@ -178,11 +178,12 @@ describe("AcpClientPool", () => {
       authMethods: [],
     });
     const pool = new AcpClientPool();
-    const client = pool.acquire({
+    const options = {
       authMethod: false,
       cancelGraceMs: 10,
       spawn: () => child,
-    });
+    } as const;
+    const client = pool.acquire(options);
     const session = await client.newSession({
       cwd: "/fixture",
       mcpServers: [],
@@ -196,6 +197,8 @@ describe("AcpClientPool", () => {
     });
     const rejection = expect(prompt).rejects.toMatchObject({ code: "EPIPE" });
     await new Promise((resolve) => setImmediate(resolve));
+    expect(client.isUsable).toBe(false);
+    expect(pool.acquire(options)).not.toBe(client);
 
     await expect(pool.close()).resolves.toBeUndefined();
     await rejection;

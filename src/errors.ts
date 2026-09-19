@@ -6,6 +6,7 @@ import {
   AcpProcessExitError,
   AcpSpawnError,
   AcpTimeoutError,
+  stripAnsiEscapeSequences,
 } from "./acp/errors.js";
 
 export interface GrokBuildErrorData {
@@ -45,28 +46,55 @@ export function createGrokBuildAuthenticationError(
   return new LoadAPIKeyError({ message });
 }
 
-const AUTHENTICATION_FAILURE_DIAGNOSTICS = [
+const STRONG_AUTHENTICATION_FAILURE_DIAGNOSTICS = [
   /^(?:error:\s*)?(?:authrequired|authorizationrequired)\b/i,
   /^(?:error:\s*)?(?:authentication|login)\s+(?:is\s+)?required\b/i,
   /^(?:error:\s*)?unauthorized\b/i,
   /^(?:error:\s*)?unauthenticated\b/i,
   /^(?:error:\s*)?(?:http(?:\s+status)?\s*)?401\b/i,
   /^(?:error:\s*)?not\s+(?:logged\s+in|signed\s+in)\b/i,
+];
+
+const API_KEY_FAILURE_DIAGNOSTICS = [
   /^(?:error:\s*)?(?:missing|invalid|expired)\s+(?:xai[_\s-]?)?api[_\s-]?key\b/i,
   /^(?:error:\s*)?(?:xai[_\s-]?)?api[_\s-]?key\s+(?:is\s+)?(?:missing|invalid|expired)\b/i,
 ];
 
-function normalizeAuthenticationDiagnostic(diagnostic: string): string {
-  return diagnostic
+type DiagnosticSeverity =
+  | "TRACE"
+  | "DEBUG"
+  | "INFO"
+  | "WARN"
+  | "ERROR"
+  | "FATAL";
+
+function normalizeAuthenticationDiagnostic(diagnostic: string): {
+  text: string;
+  severity?: DiagnosticSeverity;
+} {
+  let text = stripAnsiEscapeSequences(diagnostic)
     .trim()
     .replace(
       /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\s+/i,
       "",
     )
     .replace(/^(?:\[[^\]\r\n]+\]\s*)+/, "")
-    .replace(/^(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b[:\s-]*/i, "")
-    .replace(/^(?:\[[^\]\r\n]+\]\s*)+/, "")
     .trim();
+  const severityMatch =
+    /^(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b[:\s-]*/i.exec(text);
+  const severity = severityMatch?.[1]?.toUpperCase();
+  if (severityMatch) text = text.slice(severityMatch[0].length);
+  text = text
+    .replace(/^(?:\[[^\]\r\n]+\]\s*)+/, "")
+    .replace(/^[A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)*:\s*/, "")
+    .trim();
+  return {
+    text,
+    severity:
+      severity === "WARNING"
+        ? "WARN"
+        : (severity as DiagnosticSeverity | undefined),
+  };
 }
 
 function containsAuthenticationFailureDiagnostic(
@@ -75,12 +103,20 @@ function containsAuthenticationFailureDiagnostic(
   return sources
     .flatMap((source) => source.split(/[\r\n\u2028\u2029]+|;\s+/))
     .map(normalizeAuthenticationDiagnostic)
-    .filter(Boolean)
-    .some((diagnostic) =>
-      AUTHENTICATION_FAILURE_DIAGNOSTICS.some((pattern) =>
-        pattern.test(diagnostic),
-      ),
-    );
+    .filter(({ text }) => Boolean(text))
+    .some(({ text, severity }) => {
+      if (
+        STRONG_AUTHENTICATION_FAILURE_DIAGNOSTICS.some((pattern) =>
+          pattern.test(text),
+        )
+      ) {
+        return true;
+      }
+      if (severity && severity !== "ERROR" && severity !== "FATAL") {
+        return false;
+      }
+      return API_KEY_FAILURE_DIAGNOSTICS.some((pattern) => pattern.test(text));
+    });
 }
 
 export function mapAcpError(

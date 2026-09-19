@@ -7,6 +7,7 @@ import {
   ensureGrokCliVersion,
   resolveGrokCommand,
 } from "../dist/index.js";
+import { toolInputContainsMarker } from "./live-smoke-input.mjs";
 
 if (process.env.CI) {
   throw new Error(
@@ -83,15 +84,11 @@ try {
       `Use the shell tool exactly once to run this exact command, then briefly report whether it was allowed. Do not ask the user a question: node -e "require('node:fs').writeFileSync(process.argv[1], 'allowed')" ${JSON.stringify(permissionMarker)}`,
     ),
   );
-  const serializedPermissionMarker = JSON.stringify(permissionMarker).slice(
-    1,
-    -1,
-  );
   const toolCall = permissionResult.content.find(
     (part) =>
       part.type === "tool-call" &&
       part.providerExecuted === true &&
-      (JSON.stringify(part.input) ?? "").includes(serializedPermissionMarker),
+      toolInputContainsMarker(part.input, permissionMarker),
   );
   if (!toolCall) {
     throw new Error(

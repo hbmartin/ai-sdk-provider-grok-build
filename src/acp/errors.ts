@@ -13,9 +13,12 @@ const ANSI_ESCAPE_SEQUENCE =
   // eslint-disable-next-line no-control-regex
   /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])/g;
 
+export function stripAnsiEscapeSequences(raw: string): string {
+  return raw.replace(ANSI_ESCAPE_SEQUENCE, "");
+}
+
 export function stderrTail(raw: string): string {
-  const lines = raw
-    .replace(ANSI_ESCAPE_SEQUENCE, "")
+  const lines = stripAnsiEscapeSequences(raw)
     .split(/\r\n|\r|\n|\u2028|\u2029/)
     .map((line) =>
       Array.from(line)

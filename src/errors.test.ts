@@ -5,6 +5,7 @@ import {
   AcpAuthenticationError,
   AcpJsonRpcError,
   AcpProcessExitError,
+  AcpProtocolError,
   AcpSpawnError,
 } from "./acp/errors.js";
 import {
@@ -93,6 +94,26 @@ describe("mapAcpError", () => {
     expect(mapped).toMatchObject({
       isRetryable: false,
       data: { code: "PROCESS_EXIT", exitCode: 9, stderr: "agent crashed\n" },
+    });
+  });
+
+  it("keeps malformed process output non-retryable with exit metadata", () => {
+    const mapped = mapAcpError(
+      new AcpProtocolError("Invalid JSON from Grok ACP stdout", {
+        code: "PROTOCOL_ERROR",
+        exitCode: 12,
+        stderr: "parser crash detail\n",
+      }),
+    );
+
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).toMatchObject({
+      isRetryable: false,
+      data: {
+        code: "PROTOCOL_ERROR",
+        exitCode: 12,
+        stderr: "parser crash detail\n",
+      },
     });
   });
 
@@ -206,6 +227,35 @@ describe("mapGrokExecError", () => {
       }),
     );
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it.each([
+    "2026-07-13T03:48:09Z ERROR grok::auth: Login required",
+    "\u001b[31mERROR\u001b[0m grok::auth: Unauthenticated",
+  ])("normalizes logger targets and ANSI colors: %s", (diagnostic) => {
+    const mapped = mapGrokExecError(
+      new GrokCliError("Grok CLI exited with code 7", {
+        code: "GROK_CLI_PROCESS_EXIT",
+        exitCode: 7,
+        stderr: diagnostic,
+      }),
+    );
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it.each([
+    "WARN api key missing for optional telemetry",
+    "INFO invalid XAI_API_KEY for optional metrics export",
+  ])("does not promote optional credential diagnostics: %s", (diagnostic) => {
+    const mapped = mapGrokExecError(
+      new GrokCliError("Grok CLI exited with code 7", {
+        code: "GROK_CLI_PROCESS_EXIT",
+        exitCode: 7,
+        stderr: diagnostic,
+      }),
+    );
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
   });
 
   it.each([
