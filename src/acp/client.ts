@@ -14,6 +14,7 @@ import {
   AcpProtocolError,
   AcpSpawnError,
   AcpTimeoutError,
+  isAcpAuthenticationRpcError,
 } from "./errors.js";
 import type {
   AcpAgentRequestMap,
@@ -54,15 +55,10 @@ const CANCEL_GRACE_MS = 250;
 const TERMINATE_GRACE_MS = 500;
 const KILL_GRACE_MS = 250;
 const PROCESS_OUTPUT_DRAIN_GRACE_MS = 500;
+const TERMINAL_STDIN_FAILURE_GRACE_MS = 500;
 const ACP_ABORT_MESSAGE = "The ACP operation was aborted.";
 const SESSIONLESS_AGENT_REQUEST_QUEUE = Symbol("sessionless-agent-request");
-const SPAWN_FAILURE_CODES = new Set([
-  "EACCES",
-  "ELOOP",
-  "ENOENT",
-  "ENOEXEC",
-  "ENOTDIR",
-]);
+const SESSIONLESS_CALLBACK_QUEUE = Symbol("sessionless-callback");
 const TERMINAL_STDIN_FAILURE_CODES = new Set([
   "ECANCELED",
   "ECONNABORTED",
@@ -190,10 +186,17 @@ type RequestHandler<Method extends keyof AcpAgentRequestMap> = (
 
 interface PendingRequest {
   method: keyof AcpRequestMap;
+  sessionId?: string;
+  responseReceived: boolean;
   resolve(value: unknown): void;
   reject(error: unknown): void;
   timer: NodeJS.Timeout;
   cleanup(): void;
+}
+
+interface PromptUpdateRegistration {
+  active: boolean;
+  handler(update: AcpSessionUpdateParams): void | Promise<void>;
 }
 
 interface PendingPermission {
@@ -204,6 +207,27 @@ interface PendingPermission {
 }
 
 type ClientState = "idle" | "running" | "disposed" | "exited";
+type CallbackQueueKey = string | typeof SESSIONLESS_CALLBACK_QUEUE;
+
+interface AcpClientLifecycle {
+  terminalFailure: Promise<Error>;
+  resolveTerminalFailure(error: Error): void;
+}
+
+const clientLifecycles = new WeakMap<AcpClient, AcpClientLifecycle>();
+
+function lifecycleFor(client: AcpClient): AcpClientLifecycle {
+  const lifecycle = clientLifecycles.get(client);
+  if (!lifecycle) throw new Error("AcpClient lifecycle was not initialized.");
+  return lifecycle;
+}
+
+/** @internal Used by the provider-local pool to retire failed clients safely. */
+export function waitForAcpClientTerminalFailure(
+  client: AcpClient,
+): Promise<Error> {
+  return lifecycleFor(client).terminalFailure;
+}
 
 /** Incremental UTF-8 NDJSON framing, including split code points and split lines. */
 export class NdjsonFramer {
@@ -284,8 +308,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isAuthenticationRpcError(error: unknown): boolean {
-  return error instanceof AcpJsonRpcError && error.rpcCode === -32000;
+function sessionIdFromParams(params: unknown): string | undefined {
+  return isRecord(params) &&
+    typeof params.sessionId === "string" &&
+    params.sessionId.length > 0
+    ? params.sessionId
+    : undefined;
 }
 
 export class AcpClient {
@@ -319,7 +347,7 @@ export class AcpClient {
   >();
   private readonly promptHandlers = new Map<
     string,
-    Set<(update: AcpSessionUpdateParams) => void | Promise<void>>
+    Set<PromptUpdateRegistration>
   >();
   private readonly activeSessions = new Set<string>();
   private readonly sessionQueues = new Map<string, Promise<void>>();
@@ -330,15 +358,13 @@ export class AcpClient {
   private readonly pendingPermissions = new Map<JsonRpcId, PendingPermission>();
   private writeQueue: Promise<void> = Promise.resolve();
   private readQueue: Promise<void> = Promise.resolve();
-  private callbackQueue: Promise<void> = Promise.resolve();
+  private readonly callbackQueues = new Map<CallbackQueueKey, Promise<void>>();
   private initializePromise?: Promise<AcpInitializeResult>;
   private initialized?: AcpInitializeResult;
   private stderr = "";
   private lastFailure?: Error;
   private exitPromise?: Promise<void>;
   private resolveExit?: () => void;
-  private terminalFailurePromise?: Promise<Error>;
-  private resolveTerminalFailure?: (error: Error) => void;
   private stdoutEndPromise?: Promise<void>;
   private stderrEndPromise?: Promise<void>;
   private readFailure?: Error;
@@ -353,6 +379,20 @@ export class AcpClient {
   private activeLeases = 0;
 
   constructor(options: AcpClientOptions = {}) {
+    let resolveTerminalFailure!: (error: Error) => void;
+    let terminalFailureSettled = false;
+    const terminalFailure = new Promise<Error>((resolve) => {
+      resolveTerminalFailure = resolve;
+    });
+    clientLifecycles.set(this, {
+      terminalFailure,
+      resolveTerminalFailure: (error) => {
+        if (terminalFailureSettled) return;
+        terminalFailureSettled = true;
+        resolveTerminalFailure(error);
+      },
+    });
+
     const resolved = resolveAcpClientOptions(options);
     this.executable = resolved.executable;
     this.args = resolved.args;
@@ -403,6 +443,7 @@ export class AcpClient {
       this.pending.size === 0 &&
       this.activeSessions.size === 0 &&
       this.sessionQueues.size === 0 &&
+      this.callbackQueues.size === 0 &&
       this.agentRequestQueues.size === 0 &&
       this.pendingPermissions.size === 0
     );
@@ -413,9 +454,14 @@ export class AcpClient {
    * This is primarily intended for integrations that pool AcpClient instances.
    */
   acquireLease(): () => void {
-    if (!this.isUsable) {
+    if (
+      this.shutdownRequested ||
+      this.state === "disposed" ||
+      this.state === "exited"
+    ) {
       throw (
         this.lastFailure ??
+        this.shutdownError ??
         new AcpError("Cannot lease an exited or disposed AcpClient.", {
           code: "CLIENT_DISPOSED",
         })
@@ -450,9 +496,29 @@ export class AcpClient {
 
   async initialize(signal?: AbortSignal): Promise<AcpInitializeResult> {
     if (signal?.aborted) throw abortError(signal, ACP_ABORT_MESSAGE);
+    if (this.shutdownRequested) {
+      throw (
+        this.lastFailure ??
+        this.shutdownError ??
+        new AcpError("Cannot initialize a disposing AcpClient.", {
+          code: "CLIENT_DISPOSED",
+        })
+      );
+    }
+    if (
+      this.provisionalStdinFailure !== undefined ||
+      (this.childExited && this.lastFailure === undefined)
+    ) {
+      throw await waitAbortably(
+        waitForAcpClientTerminalFailure(this),
+        signal,
+        ACP_ABORT_MESSAGE,
+      );
+    }
     if (!this.isUsable) {
       throw (
         this.lastFailure ??
+        this.shutdownError ??
         new AcpError("Cannot initialize an exited or disposed AcpClient.", {
           code: "CLIENT_DISPOSED",
         })
@@ -505,7 +571,7 @@ export class AcpClient {
         signal,
       );
     } catch (error) {
-      if (isAuthenticationRpcError(error)) {
+      if (isAcpAuthenticationRpcError(error)) {
         throw new AcpAuthenticationError(
           `Grok authentication with method '${methodId}' failed. Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY as an alternative.`,
           { cause: error, stderr: this.stderr, code: "AUTHENTICATION_FAILED" },
@@ -546,7 +612,7 @@ export class AcpClient {
         signal,
       );
     } catch (error) {
-      if (isAuthenticationRpcError(error)) {
+      if (isAcpAuthenticationRpcError(error)) {
         throw new AcpAuthenticationError(
           "Grok requires authentication. Run 'grok login' for cached subscription authentication or configure XAI_API_KEY.",
           { cause: error, stderr: this.stderr },
@@ -642,11 +708,17 @@ export class AcpClient {
     const signal = options.signal;
     if (signal?.aborted) throw abortError(signal, ACP_ABORT_MESSAGE);
 
-    const handler = options.onUpdate;
+    const registration: PromptUpdateRegistration | undefined = options.onUpdate
+      ? { active: true, handler: options.onUpdate }
+      : undefined;
+    const deactivateRegistration = (): void => {
+      if (registration) registration.active = false;
+    };
+    signal?.addEventListener("abort", deactivateRegistration, { once: true });
     this.activeSessions.add(params.sessionId);
-    if (handler) {
+    if (registration) {
       const handlers = this.promptHandlers.get(params.sessionId) ?? new Set();
-      handlers.add(handler);
+      handlers.add(registration);
       this.promptHandlers.set(params.sessionId, handlers);
     }
 
@@ -668,10 +740,12 @@ export class AcpClient {
       }
       throw error;
     } finally {
+      signal?.removeEventListener("abort", deactivateRegistration);
       this.activeSessions.delete(params.sessionId);
-      if (handler) {
+      if (registration) {
+        deactivateRegistration();
         const handlers = this.promptHandlers.get(params.sessionId);
-        handlers?.delete(handler);
+        handlers?.delete(registration);
         if (handlers?.size === 0) this.promptHandlers.delete(params.sessionId);
       }
     }
@@ -743,7 +817,7 @@ export class AcpClient {
         signal,
       );
     } catch (error) {
-      if (!isAuthenticationRpcError(error) || this.authMethod === false)
+      if (!isAcpAuthenticationRpcError(error) || this.authMethod === false)
         throw error;
       await this.authenticate(this.authMethod, signal);
       return await this.requestInternal(
@@ -764,19 +838,20 @@ export class AcpClient {
     if (this.state === "idle") {
       this.state = "disposed";
       this.rejectAll(disposalError);
+      lifecycleFor(this).resolveTerminalFailure(disposalError);
       return;
     }
     if (this.state === "exited" && this.lastFailure instanceof AcpSpawnError) {
       this.state = "disposed";
       this.rejectAll(disposalError);
-      this.resolveTerminalFailure?.(this.lastFailure);
+      lifecycleFor(this).resolveTerminalFailure(this.lastFailure);
       return;
     }
 
     this.shutdownRequested = true;
     this.clearProvisionalStdinFailureTimer();
     if (this.provisionalStdinFailure) {
-      this.resolveTerminalFailure?.(this.provisionalStdinFailure);
+      lifecycleFor(this).resolveTerminalFailure(this.provisionalStdinFailure);
     }
     this.cancelPendingPermissions();
     if (this.state === "running") {
@@ -809,7 +884,7 @@ export class AcpClient {
 
     this.state = "disposed";
     this.rejectAll(disposalError);
-    this.resolveTerminalFailure?.(disposalError);
+    lifecycleFor(this).resolveTerminalFailure(disposalError);
     this.activeSessions.clear();
   }
 
@@ -869,9 +944,6 @@ export class AcpClient {
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
     });
-    this.terminalFailurePromise = new Promise((resolve) => {
-      this.resolveTerminalFailure = resolve;
-    });
     let resolveStdoutEnd: (() => void) | undefined;
     this.stdoutEndPromise = new Promise((resolve) => {
       resolveStdoutEnd = resolve;
@@ -881,9 +953,11 @@ export class AcpClient {
       resolveStderrEnd = resolve;
     });
 
+    let flushingUnterminatedLine = false;
     const framer = new NdjsonFramer((line) => {
+      const unterminatedAtEof = flushingUnterminatedLine;
       this.readQueue = this.readQueue
-        .then(async () => await this.handleLine(line))
+        .then(async () => await this.handleLine(line, unterminatedAtEof))
         .catch((error: unknown) => {
           if (this.shutdownRequested) return;
           if (this.childExited) {
@@ -901,7 +975,12 @@ export class AcpClient {
       framer.push(chunk);
     });
     this.child.stdout.on("end", () => {
-      framer.end();
+      flushingUnterminatedLine = true;
+      try {
+        framer.end();
+      } finally {
+        flushingUnterminatedLine = false;
+      }
       resolveStdoutEnd?.();
     });
     this.child.stderr.on("data", (chunk: Buffer | string) => {
@@ -961,18 +1040,26 @@ export class AcpClient {
       return;
     if (this.readFailure) {
       const readFailure = this.readFailure;
+      const protocolError = new AcpProtocolError(readFailure.message, {
+        cause: readFailure,
+        code:
+          readFailure instanceof AcpError ? readFailure.code : "PROTOCOL_ERROR",
+        data: readFailure instanceof AcpError ? readFailure.data : undefined,
+        stderr: this.stderr,
+        exitCode: code,
+        signal,
+      });
+      const unterminatedAtEof =
+        readFailure instanceof AcpError &&
+        isRecord(readFailure.data) &&
+        readFailure.data.unterminatedAtEof === true;
       this.fail(
-        new AcpProtocolError(readFailure.message, {
-          cause: readFailure,
-          code:
-            readFailure instanceof AcpError
-              ? readFailure.code
-              : "PROTOCOL_ERROR",
-          data: readFailure instanceof AcpError ? readFailure.data : undefined,
-          stderr: this.stderr,
-          exitCode: code,
-          signal,
-        }),
+        unterminatedAtEof && (code !== 0 || signal !== null)
+          ? new AcpProcessExitError(code, signal, {
+              cause: protocolError,
+              stderr: this.stderr,
+            })
+          : protocolError,
       );
       return;
     }
@@ -1046,11 +1133,7 @@ export class AcpClient {
     ) {
       return true;
     }
-    return (
-      !this.childStarted &&
-      this.child?.pid === undefined &&
-      SPAWN_FAILURE_CODES.has(nodeError?.code ?? "")
-    );
+    return !this.childStarted && this.child?.pid === undefined;
   }
 
   private requestInternal<Method extends keyof AcpRequestMap>(
@@ -1067,40 +1150,53 @@ export class AcpClient {
     return new Promise<AcpRequestMap[Method]["result"]>((resolve, reject) => {
       const cleanupAbort = (): void =>
         signal?.removeEventListener("abort", onAbort);
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        cleanupAbort();
-        reject(new AcpTimeoutError(method, timeoutMs, { stderr: this.stderr }));
-      }, timeoutMs);
       const onAbort = (): void => {
-        const pending = this.pending.get(id);
-        if (!pending) return;
-        clearTimeout(pending.timer);
-        this.pending.delete(id);
-        pending.cleanup();
-        reject(abortError(signal as AbortSignal, ACP_ABORT_MESSAGE));
+        this.settlePendingRequest(id, pending, () => {
+          reject(abortError(signal as AbortSignal, ACP_ABORT_MESSAGE));
+        });
       };
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      this.pending.set(id, {
+      const pending: PendingRequest = {
         method,
+        sessionId: sessionIdFromParams(params),
+        responseReceived: false,
         resolve,
         reject,
-        timer,
+        timer: setTimeout(() => {
+          this.settlePendingRequest(id, pending, () => {
+            reject(
+              new AcpTimeoutError(method, timeoutMs, { stderr: this.stderr }),
+            );
+          });
+        }, timeoutMs),
         cleanup: cleanupAbort,
-      });
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, pending);
 
       void this.writeMessage({ jsonrpc: "2.0", id, method, params }).catch(
         (error: unknown) => {
-          const pending = this.pending.get(id);
-          if (!pending) return;
-          clearTimeout(pending.timer);
-          this.pending.delete(id);
-          pending.cleanup();
-          pending.reject(error);
+          this.settlePendingRequest(id, pending, () => {
+            pending.reject(error);
+          });
         },
       );
     });
+  }
+
+  private settlePendingRequest(
+    id: JsonRpcId,
+    pending: PendingRequest,
+    settle: () => void,
+  ): void {
+    if (this.pending.get(id) !== pending) return;
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    pending.cleanup();
+    if (this.shutdownRequested && this.shutdownError) {
+      pending.reject(this.shutdownError);
+      return;
+    }
+    settle();
   }
 
   private writeMessage(message: object): Promise<void> {
@@ -1160,7 +1256,10 @@ export class AcpClient {
     return operation;
   }
 
-  private async handleLine(line: string): Promise<void> {
+  private async handleLine(
+    line: string,
+    unterminatedAtEof = false,
+  ): Promise<void> {
     let message: unknown;
     try {
       message = JSON.parse(line) as unknown;
@@ -1169,6 +1268,7 @@ export class AcpClient {
         `Invalid JSON from Grok ACP stdout: ${line.slice(0, 200)}`,
         {
           cause: error,
+          data: unterminatedAtEof ? { unterminatedAtEof: true } : undefined,
           stderr: this.stderr,
         },
       );
@@ -1210,32 +1310,64 @@ export class AcpClient {
     if (id === null) return;
     const pending = this.pending.get(id);
     if (!pending) return;
-    clearTimeout(pending.timer);
-    this.pending.delete(id);
-    pending.cleanup();
+    if (pending.responseReceived) return;
+    pending.responseReceived = true;
 
-    const callbackBarrier = this.callbackQueue;
     if ("error" in record) {
       const failure = record as unknown as JsonRpcFailure;
       const error = new AcpJsonRpcError(pending.method, failure.error, {
         stderr: this.stderr,
       });
-      void callbackBarrier.then(() => pending.reject(error));
+      const callbackBarrier = this.responseCallbackBarrier(pending, undefined);
+      void callbackBarrier.then(() => {
+        this.settlePendingRequest(id, pending, () => pending.reject(error));
+      });
     } else {
       try {
         const result = validateAcpResponse(
           pending.method,
           (record as unknown as JsonRpcSuccess).result,
         );
-        void callbackBarrier.then(() => pending.resolve(result));
+        const callbackBarrier = this.responseCallbackBarrier(pending, result);
+        void callbackBarrier.then(() => {
+          this.settlePendingRequest(id, pending, () => pending.resolve(result));
+        });
       } catch (error) {
-        void callbackBarrier.then(() => pending.reject(error));
+        const callbackBarrier = this.responseCallbackBarrier(
+          pending,
+          undefined,
+        );
+        void callbackBarrier.then(() => {
+          this.settlePendingRequest(id, pending, () => pending.reject(error));
+        });
       }
     }
   }
 
+  private responseCallbackBarrier(
+    pending: PendingRequest,
+    result: unknown,
+  ): Promise<void> {
+    const keys = new Set<CallbackQueueKey>();
+    if (pending.sessionId) keys.add(pending.sessionId);
+    else keys.add(SESSIONLESS_CALLBACK_QUEUE);
+    if (pending.method === "session/new") {
+      const resultSessionId = sessionIdFromParams(result);
+      if (resultSessionId) keys.add(resultSessionId);
+    }
+    return Promise.all(
+      [...keys].map(async (key) => await this.callbackBarrier(key)),
+    ).then(() => undefined);
+  }
+
+  private callbackBarrier(key: CallbackQueueKey): Promise<void> {
+    return this.callbackQueues.get(key) ?? Promise.resolve();
+  }
+
   private enqueueNotification(notification: AcpExtensionNotification): void {
     const callbacks: Array<() => Promise<void>> = [];
+    const notificationSessionId = sessionIdFromParams(notification.params);
+    const queueKey = notificationSessionId ?? SESSIONLESS_CALLBACK_QUEUE;
     if (notification.method === "session/update") {
       const params = notification.params as AcpSessionUpdateParams;
       if (!params || typeof params.sessionId !== "string" || !params.update) {
@@ -1247,8 +1379,11 @@ export class AcpClient {
       }
       const handlers = this.promptHandlers.get(params.sessionId);
       if (handlers) {
-        for (const handler of [...handlers]) {
-          callbacks.push(async () => await this.invokeSafely(handler, params));
+        for (const registration of [...handlers]) {
+          callbacks.push(async () => {
+            if (!registration.active) return;
+            await this.invokeSafely(registration.handler, params);
+          });
         }
       }
     } else {
@@ -1260,10 +1395,19 @@ export class AcpClient {
     }
 
     if (callbacks.length === 0) return;
-    const task = this.callbackQueue.then(async () => {
+    const task = this.callbackBarrier(queueKey).then(async () => {
       for (const callback of callbacks) await callback();
     });
-    this.callbackQueue = task.catch(() => undefined);
+    const tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.callbackQueues.set(queueKey, tail);
+    void tail.finally(() => {
+      if (this.callbackQueues.get(queueKey) === tail) {
+        this.callbackQueues.delete(queueKey);
+      }
+    });
   }
 
   private async invokeSafely<T>(
@@ -1348,12 +1492,16 @@ export class AcpClient {
       typeof params?.sessionId === "string" && params.sessionId.length > 0
         ? params.sessionId
         : SESSIONLESS_AGENT_REQUEST_QUEUE;
+    const callbackKey =
+      typeof key === "string" ? key : SESSIONLESS_CALLBACK_QUEUE;
+    const callbackBarrier = this.callbackBarrier(callbackKey);
     const previous = this.agentRequestQueues.get(key);
-    const task = (previous ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(
-        async () => await this.handleAgentRequest(request, pendingPermission),
-      );
+    const task = Promise.all([
+      (previous ?? Promise.resolve()).catch(() => undefined),
+      callbackBarrier,
+    ]).then(
+      async () => await this.handleAgentRequest(request, pendingPermission),
+    );
     const tail = task.then(
       () => undefined,
       () => undefined,
@@ -1451,16 +1599,31 @@ export class AcpClient {
 
   private validatePermissionResult(
     request: AcpRequestPermissionParams,
-    result: AcpRequestPermissionResult,
+    result: unknown,
   ): AcpRequestPermissionResult {
-    if (result.outcome.outcome === "cancelled") return result;
+    if (!isRecord(result) || !isRecord(result.outcome)) {
+      throw new AcpPermissionError(
+        `Permission callback returned an invalid result. Expected a selected or cancelled outcome. Options: ${this.describePermissionOptions(request)}.`,
+      );
+    }
+    if (result.outcome.outcome === "cancelled") {
+      return result as unknown as AcpRequestPermissionResult;
+    }
+    if (
+      result.outcome.outcome !== "selected" ||
+      typeof result.outcome.optionId !== "string"
+    ) {
+      throw new AcpPermissionError(
+        `Permission callback returned an invalid outcome. Expected a selected option or cancellation. Options: ${this.describePermissionOptions(request)}.`,
+      );
+    }
     const optionId = result.outcome.optionId;
     if (!request.options.some((option) => option.optionId === optionId)) {
       throw new AcpPermissionError(
         `Permission callback selected unknown option '${optionId}'. Options: ${this.describePermissionOptions(request)}.`,
       );
     }
-    return result;
+    return result as unknown as AcpRequestPermissionResult;
   }
 
   private defaultPermissionError(
@@ -1552,8 +1715,7 @@ export class AcpClient {
       return this.lastFailure ?? this.shutdownError ?? error;
     }
     if (this.childExited) {
-      return await (this.terminalFailurePromise ??
-        Promise.resolve(this.lastFailure ?? error));
+      return await waitForAcpClientTerminalFailure(this);
     }
     if (this.state !== "running") return this.lastFailure ?? error;
     if (!this.isTerminalStdinFailure(error)) {
@@ -1572,9 +1734,9 @@ export class AcpClient {
         ) {
           this.fail(this.provisionalStdinFailure ?? error);
         }
-      }, this.terminateGraceMs);
+      }, TERMINAL_STDIN_FAILURE_GRACE_MS);
     }
-    return await (this.terminalFailurePromise ?? Promise.resolve(error));
+    return await waitForAcpClientTerminalFailure(this);
   }
 
   private clearProvisionalStdinFailureTimer(): void {
@@ -1591,7 +1753,7 @@ export class AcpClient {
     this.clearProvisionalStdinFailureTimer();
     this.lastFailure = resolved;
     this.state = "exited";
-    this.resolveTerminalFailure?.(resolved);
+    lifecycleFor(this).resolveTerminalFailure(resolved);
     this.rejectAll(resolved);
     this.cancelPendingPermissions();
     if (!(resolved instanceof AcpSpawnError)) {

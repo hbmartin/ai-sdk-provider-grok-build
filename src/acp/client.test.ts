@@ -861,6 +861,138 @@ describe("AcpClient fixture replay", () => {
     },
   );
 
+  it.each(["session/new", "session/load"] as const)(
+    "keeps abort active while %s waits for extension callbacks",
+    async (method) => {
+      let releaseExtension!: () => void;
+      const extensionReleased = new Promise<void>((resolve) => {
+        releaseExtension = resolve;
+      });
+      let extensionStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        extensionStarted = resolve;
+      });
+      const child = new FixtureChild(readFixture("text-only.jsonl"), [method]);
+      const client = new AcpClient({
+        authMethod: false,
+        spawn: () => child,
+        onExtension: async () => {
+          extensionStarted();
+          await extensionReleased;
+        },
+      });
+      await client.initialize();
+      const controller = new AbortController();
+      const pending =
+        method === "session/new"
+          ? client.newSession(
+              { cwd: "/fixture", mcpServers: [] },
+              controller.signal,
+            )
+          : client.loadSession(
+              {
+                sessionId: "existing-session",
+                cwd: "/fixture",
+                mcpServers: [],
+              },
+              controller.signal,
+            );
+      const rejection = expect(pending).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const request = child.requests.find(
+        (message) => "method" in message && message.method === method,
+      ) as JsonRpcRequest;
+      child.send({
+        jsonrpc: "2.0",
+        method: "_x.ai/session_notification",
+        params:
+          method === "session/load" ? { sessionId: "existing-session" } : {},
+      });
+      child.send({
+        jsonrpc: "2.0",
+        id: request.id,
+        result:
+          method === "session/new"
+            ? { sessionId: "new-session" }
+            : { configOptions: [] },
+      });
+
+      await started;
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort();
+      await rejection;
+      releaseExtension();
+      await client.dispose();
+    },
+  );
+
+  it("waits for both sessionless and returned-session callbacks on session/new", async () => {
+    let releaseSessionless!: () => void;
+    const sessionlessReleased = new Promise<void>((resolve) => {
+      releaseSessionless = resolve;
+    });
+    let releaseSession!: () => void;
+    const sessionReleased = new Promise<void>((resolve) => {
+      releaseSession = resolve;
+    });
+    const started = new Set<string>();
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/new",
+    ]);
+    const client = new AcpClient({
+      authMethod: false,
+      spawn: () => child,
+      onExtension: async ({ params }) => {
+        const key =
+          isRecord(params) && typeof params.sessionId === "string"
+            ? params.sessionId
+            : "sessionless";
+        started.add(key);
+        await (key === "new-session" ? sessionReleased : sessionlessReleased);
+      },
+    });
+    await client.initialize();
+    const pending = client.newSession({ cwd: "/fixture", mcpServers: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests.find(
+      (message) =>
+        "method" in message &&
+        message.method === "session/new" &&
+        "id" in message,
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      method: "_x.ai/settings/update",
+      params: {},
+    });
+    child.send({
+      jsonrpc: "2.0",
+      method: "_x.ai/session_notification",
+      params: { sessionId: "new-session" },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: { sessionId: "new-session" },
+    });
+
+    await vi.waitFor(() =>
+      expect(started).toEqual(new Set(["sessionless", "new-session"])),
+    );
+    let settled = false;
+    void pending.finally(() => {
+      settled = true;
+    });
+    releaseSessionless();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(settled).toBe(false);
+    releaseSession();
+    await expect(pending).resolves.toMatchObject({ sessionId: "new-session" });
+    await client.dispose();
+  });
+
   it("propagates abort through lazy authentication without retrying the session", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/new",
@@ -947,6 +1079,32 @@ describe("AcpClient failures", () => {
     await expect(client.dispose()).resolves.toBeUndefined();
   });
 
+  it.each(["EAGAIN", "EPERM", "EMFILE"])(
+    "classifies pre-start %s from a PID-less child as a spawn failure",
+    async (code) => {
+      const stdin = new Writable({
+        write() {
+          // Keep the initial write pending so no startup evidence is recorded.
+        },
+      });
+      const child = new CustomStdinChild(stdin);
+      const client = new AcpClient({ spawn: () => child });
+      const pending = client.initialize();
+      const cause = Object.assign(new Error(`spawn failed with ${code}`), {
+        code,
+      });
+      child.emit("error", cause);
+
+      await expect(pending).rejects.toMatchObject({
+        name: "AcpSpawnError",
+        code,
+        cause,
+      });
+      expect(child.killSignals).toEqual([]);
+      await client.dispose();
+    },
+  );
+
   it("fails initialization on a malformed JSON line", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "initialize",
@@ -1009,6 +1167,52 @@ describe("AcpClient failures", () => {
     expect(client.failure).toMatchObject({ code: "PROCESS_EXIT" });
   });
 
+  it("keeps terminal stdin diagnosis independent from terminate grace", async () => {
+    vi.useFakeTimers();
+    try {
+      const pipeError = Object.assign(new Error("write EPIPE"), {
+        code: "EPIPE",
+      });
+      const stdin = new Writable({
+        write(_chunk, _encoding, callback) {
+          callback(pipeError);
+        },
+      });
+      const child = new CustomStdinChild(stdin);
+      const client = new AcpClient({
+        terminateGraceMs: 0,
+        spawn: () => child,
+      });
+      const pending = client.initialize();
+      let settled = false;
+      void pending.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.isUsable).toBe(false);
+      expect(settled).toBe(false);
+
+      child.emit("exit", 9, null);
+      child.stdout.end();
+      child.stderr.end("complete crash output\n");
+
+      await expect(pending).rejects.toMatchObject({
+        name: "AcpProcessExitError",
+        code: "PROCESS_EXIT",
+        exitCode: 9,
+        stderr: "complete crash output\n",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["EOF", "ENOTCONN", "ECONNABORTED", "ECANCELED"])(
     "defers terminal stdin error %s to process-exit details",
     async (code) => {
@@ -1037,6 +1241,38 @@ describe("AcpClient failures", () => {
     },
   );
 
+  it("waits for terminal diagnostics when reused during provisional EPIPE", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    vi.spyOn(child.stdin, "write").mockImplementationOnce(() => {
+      throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    });
+    const failedWrite = client.notify("session/cancel", {
+      sessionId: "session-terminal",
+    });
+    const writeRejection = expect(failedWrite).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      exitCode: 14,
+      stderr: "terminal crash detail\n",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(client.isUsable).toBe(false);
+
+    const release = client.acquireLease();
+    const reinitialize = client.initialize();
+    const initializeRejection = expect(reinitialize).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      exitCode: 14,
+      stderr: "terminal crash detail\n",
+    });
+    child.failWithStderr("terminal crash detail\n", 14);
+
+    await Promise.all([writeRejection, initializeRejection]);
+    release();
+    await client.dispose();
+  });
+
   it("unblocks disposal when EPIPE occurs during the terminal-failure grace window", async () => {
     vi.useFakeTimers();
     try {
@@ -1056,7 +1292,7 @@ describe("AcpClient failures", () => {
         prompt: [{ type: "text", text: "wait" }],
       });
       const promptRejection = expect(prompt).rejects.toMatchObject({
-        code: "EPIPE",
+        code: "CLIENT_DISPOSED",
       });
       await vi.advanceTimersByTimeAsync(0);
 
@@ -1316,6 +1552,30 @@ describe("AcpClient failures", () => {
       code: "JSON_RPC_ERROR",
       rpcCode: -32603,
       method: "authenticate",
+    });
+    await client.dispose();
+  });
+
+  it("wraps token-refresh failures from authenticate as login errors", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "authenticate",
+    ]);
+    const client = new AcpClient({ spawn: () => child });
+    const pending = client.authenticate();
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests.find(
+      (message) => "method" in message && message.method === "authenticate",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      error: { code: -32603, message: "token refresh failed" },
+    });
+
+    await expect(pending).rejects.toMatchObject({
+      name: "AcpAuthenticationError",
+      code: "AUTHENTICATION_FAILED",
+      cause: { rpcCode: -32603, rpcMessage: "token refresh failed" },
     });
     await client.dispose();
   });
@@ -1677,7 +1937,7 @@ describe("AcpClient failures", () => {
     await expect(pending).resolves.toMatchObject({ stopReason: "end_turn" });
   });
 
-  it("correlates a terminal response before awaiting slow update callbacks", async () => {
+  it("keeps process failure authoritative while a response awaits callbacks", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/prompt",
     ]);
@@ -1705,6 +1965,11 @@ describe("AcpClient failures", () => {
     const prompt = client.prompt({
       sessionId: session.sessionId,
       prompt: [{ type: "text", text: "wait" }],
+    });
+    const rejection = expect(prompt).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      code: "PROCESS_EXIT",
+      exitCode: 0,
     });
     await new Promise((resolve) => setImmediate(resolve));
     const request = child.requests.find(
@@ -1735,15 +2000,20 @@ describe("AcpClient failures", () => {
 
     await started;
     let settled = false;
-    void prompt.finally(() => {
-      settled = true;
-    });
+    void prompt.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
     await new Promise((resolve) => setImmediate(resolve));
-    expect(settled).toBe(false);
+    expect(settled).toBe(true);
     expect(client.failure).toMatchObject({ code: "PROCESS_EXIT", exitCode: 0 });
 
+    await rejection;
     releaseUpdate();
-    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
   });
 
   it("keeps malformed buffered output authoritative over process exit", async () => {
@@ -1768,6 +2038,52 @@ describe("AcpClient failures", () => {
         name: "AcpProtocolError",
         code: "PROTOCOL_ERROR",
       },
+    });
+  });
+
+  it("reports unterminated crash JSON as a process exit with the parse failure as its cause", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "initialize",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    child.sendRaw('{"jsonrpc":"2.0","id":');
+    child.stderr.write("panic: stdout writer aborted\n");
+    child.emit("exit", 17, null);
+    child.stdout.end();
+    child.stderr.end();
+
+    await expect(pending).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      code: "PROCESS_EXIT",
+      exitCode: 17,
+      stderr: "panic: stdout writer aborted\n",
+      cause: {
+        name: "AcpProtocolError",
+        code: "PROTOCOL_ERROR",
+        data: { unterminatedAtEof: true },
+      },
+    });
+  });
+
+  it("keeps unterminated JSON on a clean exit as a protocol error", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "initialize",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    const pending = client.initialize();
+    await new Promise((resolve) => setImmediate(resolve));
+    child.sendRaw('{"jsonrpc":"2.0","id":');
+    child.emit("exit", 0, null);
+    child.stdout.end();
+    child.stderr.end();
+
+    await expect(pending).rejects.toMatchObject({
+      name: "AcpProtocolError",
+      code: "PROTOCOL_ERROR",
+      exitCode: 0,
+      data: { unterminatedAtEof: true },
     });
   });
 
@@ -1993,6 +2309,76 @@ describe("AcpClient agent requests", () => {
       }),
     );
     await vi.waitFor(() => expect(client.isIdle).toBe(true));
+    await client.dispose();
+  });
+
+  it("delivers a tool update before its permission request", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    let releaseUpdate!: () => void;
+    const updateReleased = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    let updateStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      updateStarted = resolve;
+    });
+    const order: string[] = [];
+    const client = new AcpClient({
+      authMethod: false,
+      spawn: () => child,
+      onUpdate: async () => {
+        order.push("update-start");
+        updateStarted();
+        await updateReleased;
+        order.push("update-finish");
+      },
+      onPermissionRequest: () => {
+        order.push("permission");
+        return { outcome: { outcome: "selected", optionId: "allow" } };
+      },
+    });
+    await client.initialize();
+    child.send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "session-order",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-order",
+          title: "Run",
+          rawInput: {},
+        },
+      },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: "permission-order",
+      method: "session/request_permission",
+      params: {
+        sessionId: "session-order",
+        toolCall: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call-order",
+        },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+        ],
+      },
+    });
+
+    await started;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(order).toEqual(["update-start"]);
+    releaseUpdate();
+    await vi.waitFor(() =>
+      expect(child.requests).toContainEqual({
+        jsonrpc: "2.0",
+        id: "permission-order",
+        result: { outcome: { outcome: "selected", optionId: "allow" } },
+      }),
+    );
+    expect(order).toEqual(["update-start", "update-finish", "permission"]);
     await client.dispose();
   });
 
@@ -2344,6 +2730,50 @@ describe("AcpClient agent requests", () => {
     await client.dispose();
   });
 
+  it.each([
+    ["undefined", undefined, "invalid result"],
+    ["malformed", { outcome: {} }, "invalid outcome"],
+  ])(
+    "returns a clear permission error for a %s handler result",
+    async (label, handlerResult, expectedMessage) => {
+      const child = new FixtureChild(readFixture("text-only.jsonl"));
+      const client = new AcpClient({ authMethod: false, spawn: () => child });
+      client.registerRequestHandler(
+        "session/request_permission",
+        () => handlerResult as never,
+      );
+      await client.initialize();
+
+      child.send({
+        jsonrpc: "2.0",
+        id: `permission-${label}`,
+        method: "session/request_permission",
+        params: {
+          sessionId: "session-1",
+          toolCall: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call-4",
+          },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      });
+
+      await vi.waitFor(() =>
+        expect(child.requests).toContainEqual({
+          jsonrpc: "2.0",
+          id: `permission-${label}`,
+          error: {
+            code: -32001,
+            message: expect.stringContaining(expectedMessage),
+          },
+        }),
+      );
+      await client.dispose();
+    },
+  );
+
   it("advertises and handles filesystem RPCs only when explicitly enabled", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"));
     const client = new AcpClient({
@@ -2535,5 +2965,286 @@ describe("AcpClient prompt concurrency", () => {
     expect(client.failure).toBeUndefined();
     expect(client.isUsable).toBe(true);
     await client.dispose();
+  });
+
+  it("does not let a blocked session callback delay another session", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    let releaseFirst!: () => void;
+    const firstReleased = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    const secondUpdates: string[] = [];
+    const first = client.prompt(
+      {
+        sessionId: "session-a",
+        prompt: [{ type: "text", text: "first" }],
+      },
+      {
+        onUpdate: async () => {
+          firstStarted();
+          await firstReleased;
+        },
+      },
+    );
+    const second = client.prompt(
+      {
+        sessionId: "session-b",
+        prompt: [{ type: "text", text: "second" }],
+      },
+      {
+        onUpdate: ({ update }) => {
+          secondUpdates.push(update.sessionUpdate);
+        },
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const requests = child.requests.filter(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest[];
+    const requestFor = (sessionId: string) =>
+      requests.find(
+        (request) =>
+          isRecord(request.params) && request.params.sessionId === sessionId,
+      ) as JsonRpcRequest;
+
+    child.send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "session-a",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "blocked" },
+        },
+      },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: requestFor("session-a").id,
+      result: { stopReason: "end_turn" },
+    });
+    await started;
+    child.send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "session-b",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "healthy" },
+        },
+      },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: requestFor("session-b").id,
+      result: { stopReason: "end_turn" },
+    });
+
+    await expect(second).resolves.toMatchObject({ stopReason: "end_turn" });
+    expect(secondUpdates).toEqual(["agent_message_chunk"]);
+    releaseFirst();
+    await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+    await client.dispose();
+  });
+
+  it("keeps prompt deadlines active and skips queued callbacks after timeout", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    vi.useFakeTimers();
+    try {
+      let releaseUpdate!: () => void;
+      const updateReleased = new Promise<void>((resolve) => {
+        releaseUpdate = resolve;
+      });
+      let updateStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        updateStarted = resolve;
+      });
+      let callbackCount = 0;
+      const prompt = client.prompt(
+        {
+          sessionId: "session-timeout",
+          prompt: [{ type: "text", text: "wait" }],
+        },
+        {
+          timeoutMs: 25,
+          onUpdate: async () => {
+            callbackCount++;
+            if (callbackCount === 1) {
+              updateStarted();
+              await updateReleased;
+            }
+          },
+        },
+      );
+      const rejection = expect(prompt).rejects.toMatchObject({
+        name: "AcpTimeoutError",
+        code: "TIMEOUT",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const request = child.requests.find(
+        (message) => "method" in message && message.method === "session/prompt",
+      ) as JsonRpcRequest;
+      for (const text of ["first", "second"]) {
+        child.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "session-timeout",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text },
+            },
+          },
+        });
+      }
+      child.send({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { stopReason: "end_turn" },
+      });
+
+      await started;
+      await vi.advanceTimersByTimeAsync(25);
+      await rejection;
+      releaseUpdate();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callbackCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      await client.dispose();
+    }
+  });
+
+  it("deactivates queued prompt callbacks as soon as the prompt is aborted", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    const client = new AcpClient({ authMethod: false, spawn: () => child });
+    await client.initialize();
+    let releaseUpdate!: () => void;
+    const updateReleased = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    let updateStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      updateStarted = resolve;
+    });
+    let callbackCount = 0;
+    const controller = new AbortController();
+    const prompt = client.prompt(
+      {
+        sessionId: "session-abort",
+        prompt: [{ type: "text", text: "wait" }],
+      },
+      {
+        signal: controller.signal,
+        onUpdate: async () => {
+          callbackCount++;
+          if (callbackCount === 1) {
+            updateStarted();
+            await updateReleased;
+          }
+        },
+      },
+    );
+    const rejection = expect(prompt).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const text of ["first", "second"]) {
+      child.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "session-abort",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text },
+          },
+        },
+      });
+    }
+
+    await started;
+    controller.abort();
+    releaseUpdate();
+    await rejection;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(callbackCount).toBe(1);
+    await client.dispose();
+  });
+
+  it("keeps disposal active while a response awaits callbacks", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/prompt",
+    ]);
+    let releaseUpdate!: () => void;
+    const updateReleased = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    let updateStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      updateStarted = resolve;
+    });
+    const client = new AcpClient({
+      authMethod: false,
+      cancelGraceMs: 0,
+      spawn: () => child,
+    });
+    await client.initialize();
+    const prompt = client.prompt(
+      {
+        sessionId: "session-dispose-callback",
+        prompt: [{ type: "text", text: "wait" }],
+      },
+      {
+        onUpdate: async () => {
+          updateStarted();
+          await updateReleased;
+        },
+      },
+    );
+    const rejection = expect(prompt).rejects.toMatchObject({
+      code: "CLIENT_DISPOSED",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const request = child.requests.find(
+      (message) => "method" in message && message.method === "session/prompt",
+    ) as JsonRpcRequest;
+    child.send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "session-dispose-callback",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "held" },
+        },
+      },
+    });
+    child.send({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: { stopReason: "end_turn" },
+    });
+    await started;
+
+    const disposal = client.dispose();
+    releaseUpdate();
+    await rejection;
+    await disposal;
   });
 });

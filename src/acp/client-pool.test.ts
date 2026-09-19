@@ -171,38 +171,94 @@ describe("AcpClientPool", () => {
     );
   });
 
-  it("closes after a provisional EPIPE blocks an active session write", async () => {
-    const child = new InitializeChild({
+  it("replaces but does not dispose a client during provisional EPIPE diagnosis", async () => {
+    const result = {
       protocolVersion: 1,
       agentCapabilities: {},
       authMethods: [],
-    });
-    const pool = new AcpClientPool();
+    };
+    const firstChild = new InitializeChild(result);
+    const replacementChild = new InitializeChild(result);
+    const children = [firstChild, replacementChild];
+    let spawned = 0;
+    const pool = new AcpClientPool({ maxClients: 1 });
     const options = {
       authMethod: false,
       cancelGraceMs: 10,
-      spawn: () => child,
+      spawn: () => children[spawned++] as InitializeChild,
     } as const;
     const client = pool.acquire(options);
+    const disposeSpy = vi.spyOn(client, "dispose");
+    const release = client.acquireLease();
     const session = await client.newSession({
       cwd: "/fixture",
       mcpServers: [],
     });
-    vi.spyOn(child.stdin, "write").mockImplementationOnce(() => {
+    vi.spyOn(firstChild.stdin, "write").mockImplementationOnce(() => {
       throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
     });
     const prompt = client.prompt({
       sessionId: session.sessionId,
       prompt: [{ type: "text", text: "wait" }],
     });
-    const rejection = expect(prompt).rejects.toMatchObject({ code: "EPIPE" });
+    const rejection = expect(prompt).rejects.toMatchObject({
+      name: "AcpProcessExitError",
+      code: "PROCESS_EXIT",
+      exitCode: 9,
+      stderr: "complete crash output\n",
+    });
     await new Promise((resolve) => setImmediate(resolve));
     expect(client.isUsable).toBe(false);
-    expect(pool.acquire(options)).not.toBe(client);
+    const replacement = pool.acquire(options);
+    expect(replacement).not.toBe(client);
+    expect(firstChild.killSignals).toEqual([]);
+    expect(disposeSpy).not.toHaveBeenCalled();
 
+    firstChild.stderr.write("complete crash output\n");
+    firstChild.emit("exit", 9, null);
+    firstChild.stdout.end();
+    firstChild.stderr.end();
+
+    await rejection;
+    await vi.waitFor(() => expect(disposeSpy).toHaveBeenCalledOnce());
+    release();
+    expect(firstChild.killSignals).toEqual([]);
+    await expect(pool.close()).resolves.toBeUndefined();
+  });
+
+  it("closes clients retired during provisional stdin diagnosis", async () => {
+    const result = {
+      protocolVersion: 1,
+      agentCapabilities: {},
+      authMethods: [],
+    };
+    const firstChild = new InitializeChild(result);
+    const replacementChild = new InitializeChild(result);
+    const children = [firstChild, replacementChild];
+    let spawned = 0;
+    const pool = new AcpClientPool({ maxClients: 1 });
+    const options = {
+      authMethod: false,
+      terminateGraceMs: 0,
+      spawn: () => children[spawned++] as InitializeChild,
+    } as const;
+    const client = pool.acquire(options);
+    await client.initialize();
+    vi.spyOn(firstChild.stdin, "write").mockImplementationOnce(() => {
+      throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    });
+    const failedWrite = client.notify("session/cancel", {
+      sessionId: "retired-session",
+    });
+    const rejection = expect(failedWrite).rejects.toMatchObject({
+      code: "EPIPE",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(pool.acquire(options)).not.toBe(client);
     await expect(pool.close()).resolves.toBeUndefined();
     await rejection;
-    expect(child.killSignals).toEqual(["SIGTERM"]);
+    expect(firstChild.killSignals).toContain("SIGTERM");
   });
 
   it("evicts the least-recently-used idle client at capacity", async () => {

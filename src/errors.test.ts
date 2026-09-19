@@ -50,6 +50,28 @@ describe("mapAcpError", () => {
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
   });
 
+  it("maps bounded token-refresh failures to the auth surface", () => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("authenticate", {
+        code: -32603,
+        message: "token refresh failed",
+      }),
+    );
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it("keeps transient authenticate service failures retryable", () => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("authenticate", {
+        code: -32603,
+        message: "Authentication service unavailable",
+      }),
+    );
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toMatchObject({ isRetryable: true });
+  });
+
   it("does not reinterpret resource-not-found text as authentication", () => {
     const mapped = mapAcpError(
       new AcpJsonRpcError("session/load", {
@@ -198,6 +220,9 @@ describe("mapGrokExecError", () => {
     "HTTP 401 unauthorized",
     "not logged in",
     "not signed in",
+    "Unauthorized: token expired",
+    "Unauthenticated: please log in",
+    "AuthRequired: run grok login",
     "missing XAI_API_KEY",
     "XAI_API_KEY is invalid",
     "expired api key",
@@ -246,6 +271,10 @@ describe("mapGrokExecError", () => {
   it.each([
     "WARN api key missing for optional telemetry",
     "INFO invalid XAI_API_KEY for optional metrics export",
+    "[WARN] api key missing for optional telemetry",
+    "[INFO] invalid XAI_API_KEY for optional metrics export",
+    "[worker WARN grok::telemetry] missing api key, skipping upload",
+    "telemetry: missing api key, skipping upload",
   ])("does not promote optional credential diagnostics: %s", (diagnostic) => {
     const mapped = mapGrokExecError(
       new GrokCliError("Grok CLI exited with code 7", {

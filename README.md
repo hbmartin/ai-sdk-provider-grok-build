@@ -59,7 +59,7 @@ After `session/new` or `session/load`, the provider uses ACP `session/set_config
 
 ### `grokAgent`: pooled persistent ACP
 
-`grokAgent` reuses clients by effective process and callback configuration. Model and effort do not split the pool because Grok 1.x makes them session-scoped. Prompts and configuration changes for one session are serialized; different sessions can run concurrently.
+`grokAgent` reuses clients by effective process and callback configuration. Model and effort do not split the pool because Grok 1.x makes them session-scoped. Prompts, callback delivery, permission requests, and configuration changes for one session are serialized; different sessions continue concurrently.
 
 ```ts
 import { generateText } from "ai";
@@ -81,7 +81,7 @@ try {
 }
 ```
 
-`close()` stops new acquisitions, cancels active sessions, and awaits the bounded cancel → `SIGTERM` → `SIGKILL` ladder, including detached eviction work. `await agent[Symbol.asyncDispose]()` is equivalent. Calling one of them is mandatory for pooled providers, including the exported `grokAgent` singleton, because pooled child processes deliberately have no idle timer or shutdown hook. The pool defaults to eight process identities; at capacity it evicts the least-recently-used idle client and rejects a new identity with `POOL_CAPACITY_EXCEEDED` when all clients are active. Active generation leases prevent eviction between ACP requests. An exited pooled client is replaced on the next acquisition.
+`close()` stops new acquisitions, cancels active sessions, and awaits the bounded cancel → `SIGTERM` → `SIGKILL` ladder, including detached eviction and retirement work. `await agent[Symbol.asyncDispose]()` is equivalent. Calling one of them is mandatory for pooled providers, including the exported `grokAgent` singleton, because pooled child processes deliberately have no idle timer or shutdown hook. The pool defaults to eight process identities; at capacity it evicts the least-recently-used idle client and rejects a new identity with `POOL_CAPACITY_EXCEEDED` when all clients are active. Active generation leases prevent eviction between ACP requests. An unusable client is removed from lookup and replaced without interrupting its in-flight requests while terminal diagnostics are still being collected; the retired client is disposed after that bounded settlement completes.
 
 ### `grokExec`: headless and native schemas
 
@@ -210,7 +210,7 @@ ACP permission requests fail closed when no callback is installed. Only explicit
 
 Abort and stream cancellation preserve the caller's reason, cancel the ACP session or terminate the headless child, and use bounded escalation so orphan processes are not left behind. Tool side effects already started by Grok cannot be rolled back.
 
-Automatic retries are limited to failures proven to happen before prompt dispatch. ACP timeouts/process exits and JSON-RPC internal error `-32603` are retryable only before dispatch. Authentication-required `-32000`, missing-resource `-32002`, cancellation, prompt timeouts, missing terminal records, non-zero headless exits, explicit headless error events, and all post-dispatch failures are non-retryable because a tool side effect may already have occurred.
+Automatic retries are limited to failures proven to happen before prompt dispatch. ACP timeouts/process exits and generic JSON-RPC internal error `-32603` are retryable only before dispatch. Authentication-required `-32000` and credential-specific `-32603` responses (for example, token-refresh failures), missing-resource `-32002`, cancellation, prompt timeouts, missing terminal records, non-zero headless exits, explicit headless error events, and all post-dispatch failures are non-retryable because a tool side effect may already have occurred.
 
 ## Prompt and media behavior
 
@@ -226,7 +226,7 @@ Raw ACP/headless events, tool inputs/outputs, usage, model catalogs, and extensi
 
 See [examples](examples/README.md), [session continuity](docs/session-continuity.md), [known limitations](LIMITATIONS.md), and the fixture-backed [gap analysis](GAP_ANALYSIS.md).
 
-The root export includes `AcpClient` and its protocol/process types as a supported low-level surface. Its idempotent `acquireLease()` method keeps a client non-idle across a multi-request lifecycle and is intended primarily for pooled integrations. Consumer update and extension callbacks are observational: exceptions are isolated from protocol correlation and prompt success. When constructing `GrokBuildLanguageModel` with a custom `clientFactory`, generated ACP `args` are omitted so the wrapper retains ownership of its command line. Such a factory must translate process-level permission settings into its own command line: client-side `permissionMode` and `alwaysApprove` control ACP permission responses but do not put the child CLI into plan mode. Real-CLI factories can opt into the built-in command resolution, version validation, and generated arguments with `validateCli: true`; built-in providers enable that path automatically. `embeddingModel()` and `imageModel()` throw `NoSuchModelError`; other non-language provider factories are not implemented.
+The root export includes `AcpClient` and its protocol/process types as a supported low-level surface. Its idempotent `acquireLease()` method keeps a client non-idle across a multi-request lifecycle and is intended primarily for pooled integrations. Consumer update and extension callbacks are observational: their exceptions are isolated, but a request preserves update-before-result ordering by waiting for callbacks already queued for its session. The request's timeout, abort signal, disposal, and process-failure handling remain active during that wait, so callback flushing cannot make settlement unbounded. When constructing `GrokBuildLanguageModel` with a custom `clientFactory`, generated ACP `args` are omitted so the wrapper retains ownership of its command line. Such a factory must translate process-level permission settings into its own command line: client-side `permissionMode` and `alwaysApprove` control ACP permission responses but do not put the child CLI into plan mode. Real-CLI factories can opt into the built-in command resolution, version validation, and generated arguments with `validateCli: true`; built-in providers enable that path automatically. `embeddingModel()` and `imageModel()` throw `NoSuchModelError`; other non-language provider factories are not implemented.
 
 ## License
 

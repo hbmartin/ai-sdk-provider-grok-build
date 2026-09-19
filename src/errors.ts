@@ -6,6 +6,7 @@ import {
   AcpProcessExitError,
   AcpSpawnError,
   AcpTimeoutError,
+  isAcpAuthenticationRpcError,
   stripAnsiEscapeSequences,
 } from "./acp/errors.js";
 
@@ -78,15 +79,29 @@ function normalizeAuthenticationDiagnostic(diagnostic: string): {
       /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\s+/i,
       "",
     )
-    .replace(/^(?:\[[^\]\r\n]+\]\s*)+/, "")
     .trim();
-  const severityMatch =
+
+  let severity: string | undefined;
+  while (true) {
+    const bracketMatch = /^\[([^\]\r\n]+)\]\s*/.exec(text);
+    if (!bracketMatch) break;
+    const bracketSeverity =
+      /(?:^|[\s:])(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)(?=$|[\s:])/i.exec(
+        bracketMatch[1] ?? "",
+      );
+    severity ??= bracketSeverity?.[1]?.toUpperCase();
+    text = text.slice(bracketMatch[0].length);
+  }
+
+  const unbracketedSeverityMatch =
     /^(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b[:\s-]*/i.exec(text);
-  const severity = severityMatch?.[1]?.toUpperCase();
-  if (severityMatch) text = text.slice(severityMatch[0].length);
+  severity ??= unbracketedSeverityMatch?.[1]?.toUpperCase();
+  if (unbracketedSeverityMatch) {
+    text = text.slice(unbracketedSeverityMatch[0].length);
+  }
   text = text
     .replace(/^(?:\[[^\]\r\n]+\]\s*)+/, "")
-    .replace(/^[A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)*:\s*/, "")
+    .replace(/^[A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)+:\s*/, "")
     .trim();
   return {
     text,
@@ -136,7 +151,7 @@ export function mapAcpError(
   if (error instanceof AcpAuthenticationError) {
     return createGrokBuildAuthenticationError(error.message);
   }
-  if (error instanceof AcpJsonRpcError && error.rpcCode === -32000) {
+  if (isAcpAuthenticationRpcError(error)) {
     return createGrokBuildAuthenticationError(error.message);
   }
 
@@ -159,7 +174,9 @@ export function mapAcpError(
     !options.postDispatch &&
     (error instanceof AcpTimeoutError ||
       error instanceof AcpProcessExitError ||
-      (error instanceof AcpJsonRpcError && error.rpcCode === -32603));
+      (error instanceof AcpJsonRpcError &&
+        error.rpcCode === -32603 &&
+        !isAcpAuthenticationRpcError(error)));
 
   return new APICallError({
     message:
