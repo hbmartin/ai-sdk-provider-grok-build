@@ -559,8 +559,11 @@ export class AcpClient {
       (method) => method.id === methodId,
     );
     if (!advertised) {
+      const availableMethods =
+        initialized.authMethods.map((method) => method.id).join(", ") ||
+        "(none)";
       throw new AcpAuthenticationError(
-        `Grok did not advertise authentication method '${methodId}'. Available methods: ${initialized.authMethods.map((method) => method.id).join(", ") || "(none)"}.`,
+        `Grok did not advertise authentication method '${methodId}'. Available methods: ${availableMethods}. Configure 'authMethod' to one of the advertised methods. For cached authentication, run 'grok login'; alternatively, configure XAI_API_KEY.`,
         { stderr: this.stderr, code: "AUTH_METHOD_NOT_AVAILABLE" },
       );
     }

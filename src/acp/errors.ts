@@ -107,7 +107,7 @@ export class AcpJsonRpcError extends AcpProtocolError {
   }
 }
 
-/** @internal Classify only explicit ACP authentication failures. */
+/** @internal Classify canonical ACP auth errors and bounded legacy Grok auth failures. */
 export function isAcpAuthenticationRpcError(
   error: unknown,
 ): error is AcpJsonRpcError {

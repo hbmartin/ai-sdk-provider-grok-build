@@ -25,6 +25,20 @@ describe("mapAcpError", () => {
     expect(mapped.message).toContain("grok login");
   });
 
+  it("preserves auth-method recovery guidance on the AI SDK authentication surface", () => {
+    const mapped = mapAcpError(
+      new AcpAuthenticationError(
+        "Authentication method 'unsupported_method' is unavailable. Configure 'authMethod' to an advertised method, run 'grok login', or configure XAI_API_KEY.",
+        { code: "AUTH_METHOD_NOT_AVAILABLE" },
+      ),
+    );
+
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped.message).toContain("authMethod");
+    expect(mapped.message).toContain("grok login");
+    expect(mapped.message).toContain("XAI_API_KEY");
+  });
+
   it("preserves ENOENT spawn diagnostics in a non-retryable APICallError", () => {
     const mapped = mapAcpError(
       new AcpSpawnError("Could not find Grok Build executable 'grok'.", {

@@ -289,6 +289,22 @@ describe("AcpClient fixture replay", () => {
     async (method) => {
       const child = new FixtureChild(readFixture("text-only.jsonl"), [method]);
       const client = new AcpClient({ spawn: () => child });
+      const requestsForMethod = (): JsonRpcRequest[] =>
+        child.requests.filter(
+          (request): request is JsonRpcRequest =>
+            "method" in request && "id" in request && request.method === method,
+        );
+      const waitForRequest = async (index: number): Promise<JsonRpcRequest> => {
+        await vi.waitFor(() =>
+          expect(requestsForMethod()).toHaveLength(index + 1),
+        );
+        const request = requestsForMethod()[index];
+        expect(request).toBeDefined();
+        if (!request) {
+          throw new Error(`Expected request ${index + 1} for ${method}.`);
+        }
+        return request;
+      };
 
       try {
         const pending =
@@ -299,29 +315,17 @@ describe("AcpClient fixture replay", () => {
                 cwd: "/fixture",
                 mcpServers: [],
               });
-        await new Promise((resolve) => setImmediate(resolve));
-        const firstRequest = child.requests.find(
-          (request) => "method" in request && request.method === method,
-        ) as JsonRpcRequest;
+        const firstRequest = await waitForRequest(0);
         child.send({
           jsonrpc: "2.0",
           id: firstRequest.id,
           error: { code: -32603, message: "token refresh failed" },
         });
 
-        await vi.waitFor(() =>
-          expect(
-            child.requests.filter(
-              (request) => "method" in request && request.method === method,
-            ),
-          ).toHaveLength(2),
-        );
-        const retriedRequests = child.requests.filter(
-          (request) => "method" in request && request.method === method,
-        ) as JsonRpcRequest[];
+        const retriedRequest = await waitForRequest(1);
         child.send({
           jsonrpc: "2.0",
-          id: retriedRequests[1]?.id,
+          id: retriedRequest.id,
           result:
             method === "session/new" ? { sessionId: "retried-session" } : null,
         });
@@ -1610,6 +1614,32 @@ describe("AcpClient failures", () => {
       await client.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("explains how to recover when an authentication method is unavailable", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"));
+    const client = new AcpClient({ spawn: () => child });
+
+    try {
+      const error = await client
+        .authenticate("unsupported_method")
+        .catch((value: unknown) => value);
+
+      expect(error).toMatchObject({
+        name: "AcpAuthenticationError",
+        code: "AUTH_METHOD_NOT_AVAILABLE",
+      });
+      expect(error).toBeInstanceOf(Error);
+      if (error instanceof Error) {
+        expect(error.message).toContain("unsupported_method");
+        expect(error.message).toContain("cached_token");
+        expect(error.message).toContain("authMethod");
+        expect(error.message).toContain("grok login");
+        expect(error.message).toContain("XAI_API_KEY");
+      }
+    } finally {
+      await client.dispose();
     }
   });
 
