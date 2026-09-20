@@ -50,14 +50,39 @@ describe("mapAcpError", () => {
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
   });
 
-  it("maps bounded token-refresh failures to the auth surface", () => {
+  it.each(["authenticate", "initialize", "session/new", "session/load"])(
+    "maps bounded token-refresh failures from %s to the auth surface",
+    (method) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError(method, {
+          code: -32603,
+          message: "token refresh failed",
+        }),
+      );
+      expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    },
+  );
+
+  it("keeps unauthorized prompt failures on the API error surface", () => {
     const mapped = mapAcpError(
-      new AcpJsonRpcError("authenticate", {
+      new AcpJsonRpcError("session/prompt", {
         code: -32603,
-        message: "token refresh failed",
+        message: "internal error: unauthorized access to /etc/shadow",
       }),
+      undefined,
+      { postDispatch: true },
     );
-    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toMatchObject({
+      isRetryable: false,
+      data: {
+        code: "JSON_RPC_ERROR",
+        rpcCode: -32603,
+        method: "session/prompt",
+      },
+    });
   });
 
   it("keeps transient authenticate service failures retryable", () => {

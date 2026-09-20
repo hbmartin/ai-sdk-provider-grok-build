@@ -104,6 +104,12 @@ export class AcpJsonRpcError extends AcpProtocolError {
 
 const AUTHENTICATION_RPC_DIAGNOSTIC =
   /\b(?:token|credential)\s+refresh\s+failed\b|\b(?:authentication|login)\s+(?:is\s+)?required\b|\bunauthorized\b|\bunauthenticated\b|\b(?:invalid|expired)\s+(?:access\s+)?token\b/i;
+const AUTHENTICATION_RPC_METHODS = new Set([
+  "authenticate",
+  "initialize",
+  "session/new",
+  "session/load",
+]);
 
 /** @internal Classify only explicit ACP authentication failures. */
 export function isAcpAuthenticationRpcError(
@@ -113,6 +119,7 @@ export function isAcpAuthenticationRpcError(
     error instanceof AcpJsonRpcError &&
     (error.rpcCode === -32000 ||
       (error.rpcCode === -32603 &&
+        AUTHENTICATION_RPC_METHODS.has(error.method) &&
         AUTHENTICATION_RPC_DIAGNOSTIC.test(error.rpcMessage)))
   );
 }
