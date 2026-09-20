@@ -152,7 +152,9 @@ export function mapAcpError(
     return createGrokBuildAuthenticationError(error.message);
   }
   if (isAcpAuthenticationRpcError(error)) {
-    return createGrokBuildAuthenticationError(error.message);
+    return createGrokBuildAuthenticationError(
+      `${error.message} Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY.`,
+    );
   }
 
   const acpError = error instanceof AcpError ? error : undefined;
@@ -174,9 +176,7 @@ export function mapAcpError(
     !options.postDispatch &&
     (error instanceof AcpTimeoutError ||
       error instanceof AcpProcessExitError ||
-      (error instanceof AcpJsonRpcError &&
-        error.rpcCode === -32603 &&
-        !isAcpAuthenticationRpcError(error)));
+      (error instanceof AcpJsonRpcError && error.rpcCode === -32603));
 
   return new APICallError({
     message:

@@ -40,19 +40,6 @@ describe("mapAcpError", () => {
     });
   });
 
-  it.each(["initialize", "session/prompt"])(
-    "maps the ACP authentication-required code from %s to the auth surface",
-    (method) => {
-      const mapped = mapAcpError(
-        new AcpJsonRpcError(method, {
-          code: -32000,
-          message: "Authentication required",
-        }),
-      );
-      expect(mapped).toBeInstanceOf(LoadAPIKeyError);
-    },
-  );
-
   it.each([
     "authenticate",
     "initialize",
@@ -60,80 +47,89 @@ describe("mapAcpError", () => {
     "session/load",
     "session/prompt",
     "session/set_config_option",
+    "future/request",
   ])(
-    "maps bounded token-refresh failures from %s to the auth surface",
+    "maps the method-independent ACP auth_required code from %s to the auth surface",
     (method) => {
       const mapped = mapAcpError(
         new AcpJsonRpcError(method, {
-          code: -32603,
-          message: "token refresh failed",
+          code: -32000,
+          message: "Upstream authentication detail",
         }),
       );
       expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+      expect(mapped.message).toContain(method);
+      expect(mapped.message).toContain("-32000");
+      expect(mapped.message).toContain("Upstream authentication detail");
+      expect(mapped.message).toContain("grok login");
+      expect(mapped.message).toContain("XAI_API_KEY");
     },
   );
 
   it.each([
+    "token refresh failed",
+    "Login is required",
     "Unauthorized",
     "Error: Unauthenticated.",
     "Internal error: Unauthorized: token expired",
     "Unauthenticated: please log in",
-  ])("preserves explicit authentication diagnostic: %s", (message) => {
-    const mapped = mapAcpError(
-      new AcpJsonRpcError("initialize", {
-        code: -32603,
-        message,
-      }),
-    );
-    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
-  });
+    "Invalid token at position 17",
+    "HTTP 401 Unauthorized",
+  ])(
+    "does not infer ACP authentication from internal-error text: %s",
+    (message) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError("initialize", {
+          code: -32603,
+          message,
+        }),
+      );
+      expect(mapped).toBeInstanceOf(APICallError);
+      expect(mapped).toMatchObject({ isRetryable: true });
+    },
+  );
 
-  it("maps post-dispatch prompt credential failures to the auth surface", () => {
-    const mapped = mapAcpError(
-      new AcpJsonRpcError("session/prompt", {
-        code: -32603,
-        message: "Internal error: credential refresh failed",
-      }),
-      undefined,
-      { postDispatch: true },
-    );
+  it.each([
+    "Invalid token at position 17",
+    "MCP server 'notion' failed: Authentication required",
+    "HTTP 401 Unauthorized",
+  ])(
+    "keeps prompt-time internal failures non-retryable and off the auth surface: %s",
+    (message) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError("session/prompt", {
+          code: -32603,
+          message,
+        }),
+        undefined,
+        { postDispatch: true },
+      );
 
-    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
-    expect(mapped).not.toBeInstanceOf(APICallError);
-  });
+      expect(mapped).toBeInstanceOf(APICallError);
+      expect(mapped).toMatchObject({
+        isRetryable: false,
+        data: {
+          code: "JSON_RPC_ERROR",
+          rpcCode: -32603,
+          method: "session/prompt",
+        },
+      });
+    },
+  );
 
-  it("keeps pre-dispatch configuration credential failures non-retryable", () => {
+  it("maps pre-dispatch configuration auth_required to actionable guidance", () => {
     const mapped = mapAcpError(
       new AcpJsonRpcError("session/set_config_option", {
-        code: -32603,
-        message: "token refresh failed",
+        code: -32000,
+        message: "Authentication required",
       }),
     );
 
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
-    expect(mapped).not.toBeInstanceOf(APICallError);
-  });
-
-  it("keeps unauthorized prompt failures on the API error surface", () => {
-    const mapped = mapAcpError(
-      new AcpJsonRpcError("session/prompt", {
-        code: -32603,
-        message: "internal error: unauthorized access to /etc/shadow",
-      }),
-      undefined,
-      { postDispatch: true },
-    );
-
-    expect(mapped).toBeInstanceOf(APICallError);
-    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
-    expect(mapped).toMatchObject({
-      isRetryable: false,
-      data: {
-        code: "JSON_RPC_ERROR",
-        rpcCode: -32603,
-        method: "session/prompt",
-      },
-    });
+    expect(mapped.message).toContain("session/set_config_option");
+    expect(mapped.message).toContain("Authentication required");
+    expect(mapped.message).toContain("grok login");
+    expect(mapped.message).toContain("XAI_API_KEY");
   });
 
   it("keeps transient authenticate service failures retryable", () => {
@@ -148,11 +144,11 @@ describe("mapAcpError", () => {
     expect(mapped).toMatchObject({ isRetryable: true });
   });
 
-  it("does not reinterpret resource-not-found text as authentication", () => {
+  it("does not reinterpret the non-ACP unauthorized code as provider auth", () => {
     const mapped = mapAcpError(
       new AcpJsonRpcError("session/load", {
         code: -32002,
-        message: "API key resource not found",
+        message: "Unauthorized",
       }),
     );
     expect(mapped).toBeInstanceOf(APICallError);
