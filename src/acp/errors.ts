@@ -102,13 +102,20 @@ export class AcpJsonRpcError extends AcpProtocolError {
   }
 }
 
-const AUTHENTICATION_RPC_DIAGNOSTIC =
-  /\b(?:token|credential)\s+refresh\s+failed\b|\b(?:authentication|login)\s+(?:is\s+)?required\b|\bunauthorized\b|\bunauthenticated\b|\b(?:invalid|expired)\s+(?:access\s+)?token\b/i;
+const AUTHENTICATION_RPC_DIAGNOSTICS = [
+  /^\s*(?:(?:internal\s+)?error:\s*)?(?:token|credential)\s+refresh\s+failed\b/i,
+  /^\s*(?:(?:internal\s+)?error:\s*)?(?:authentication|login)\s+(?:is\s+)?required\b/i,
+  /^\s*(?:(?:internal\s+)?error:\s*)?(?:invalid|expired)\s+(?:access\s+)?token\b/i,
+  /^\s*(?:(?:internal\s+)?error:\s*)?(?:unauthorized|unauthenticated)\s*[.!]?\s*$/i,
+  /^\s*(?:(?:internal\s+)?error:\s*)?(?:unauthorized|unauthenticated)\s*:\s*(?:(?:invalid|expired)\s+(?:access\s+)?token|(?:access\s+)?token\s+(?:is\s+)?(?:invalid|expired)|(?:authentication|login)\s+(?:is\s+)?required|please\s+(?:authenticate|log\s+in))\b/i,
+];
 const AUTHENTICATION_RPC_METHODS = new Set([
   "authenticate",
   "initialize",
   "session/new",
   "session/load",
+  "session/prompt",
+  "session/set_config_option",
 ]);
 
 /** @internal Classify only explicit ACP authentication failures. */
@@ -120,7 +127,9 @@ export function isAcpAuthenticationRpcError(
     (error.rpcCode === -32000 ||
       (error.rpcCode === -32603 &&
         AUTHENTICATION_RPC_METHODS.has(error.method) &&
-        AUTHENTICATION_RPC_DIAGNOSTIC.test(error.rpcMessage)))
+        AUTHENTICATION_RPC_DIAGNOSTICS.some((diagnostic) =>
+          diagnostic.test(error.rpcMessage),
+        )))
   );
 }
 

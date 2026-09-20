@@ -40,17 +40,27 @@ describe("mapAcpError", () => {
     });
   });
 
-  it("maps the ACP authentication-required code to the auth surface", () => {
-    const mapped = mapAcpError(
-      new AcpJsonRpcError("initialize", {
-        code: -32000,
-        message: "Authentication required",
-      }),
-    );
-    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
-  });
+  it.each(["initialize", "session/prompt"])(
+    "maps the ACP authentication-required code from %s to the auth surface",
+    (method) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError(method, {
+          code: -32000,
+          message: "Authentication required",
+        }),
+      );
+      expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    },
+  );
 
-  it.each(["authenticate", "initialize", "session/new", "session/load"])(
+  it.each([
+    "authenticate",
+    "initialize",
+    "session/new",
+    "session/load",
+    "session/prompt",
+    "session/set_config_option",
+  ])(
     "maps bounded token-refresh failures from %s to the auth surface",
     (method) => {
       const mapped = mapAcpError(
@@ -62,6 +72,47 @@ describe("mapAcpError", () => {
       expect(mapped).toBeInstanceOf(LoadAPIKeyError);
     },
   );
+
+  it.each([
+    "Unauthorized",
+    "Error: Unauthenticated.",
+    "Internal error: Unauthorized: token expired",
+    "Unauthenticated: please log in",
+  ])("preserves explicit authentication diagnostic: %s", (message) => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("initialize", {
+        code: -32603,
+        message,
+      }),
+    );
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it("maps post-dispatch prompt credential failures to the auth surface", () => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("session/prompt", {
+        code: -32603,
+        message: "Internal error: credential refresh failed",
+      }),
+      undefined,
+      { postDispatch: true },
+    );
+
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).not.toBeInstanceOf(APICallError);
+  });
+
+  it("keeps pre-dispatch configuration credential failures non-retryable", () => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("session/set_config_option", {
+        code: -32603,
+        message: "token refresh failed",
+      }),
+    );
+
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).not.toBeInstanceOf(APICallError);
+  });
 
   it("keeps unauthorized prompt failures on the API error surface", () => {
     const mapped = mapAcpError(
