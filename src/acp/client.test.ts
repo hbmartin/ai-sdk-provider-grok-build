@@ -284,40 +284,114 @@ describe("AcpClient fixture replay", () => {
     await client.dispose();
   });
 
+  it.each(["session/new", "session/load"] as const)(
+    "authenticates and retries %s once after a legacy token-refresh failure",
+    async (method) => {
+      const child = new FixtureChild(readFixture("text-only.jsonl"), [method]);
+      const client = new AcpClient({ spawn: () => child });
+
+      try {
+        const pending =
+          method === "session/new"
+            ? client.newSession({ cwd: "/fixture", mcpServers: [] })
+            : client.loadSession({
+                sessionId: "existing-session",
+                cwd: "/fixture",
+                mcpServers: [],
+              });
+        await new Promise((resolve) => setImmediate(resolve));
+        const firstRequest = child.requests.find(
+          (request) => "method" in request && request.method === method,
+        ) as JsonRpcRequest;
+        child.send({
+          jsonrpc: "2.0",
+          id: firstRequest.id,
+          error: { code: -32603, message: "token refresh failed" },
+        });
+
+        await vi.waitFor(() =>
+          expect(
+            child.requests.filter(
+              (request) => "method" in request && request.method === method,
+            ),
+          ).toHaveLength(2),
+        );
+        const retriedRequests = child.requests.filter(
+          (request) => "method" in request && request.method === method,
+        ) as JsonRpcRequest[];
+        child.send({
+          jsonrpc: "2.0",
+          id: retriedRequests[1]?.id,
+          result:
+            method === "session/new" ? { sessionId: "retried-session" } : null,
+        });
+
+        await expect(pending).resolves.toEqual(
+          method === "session/new" ? { sessionId: "retried-session" } : null,
+        );
+        expect(
+          child.requests
+            .filter((request) => "method" in request)
+            .map((request) => request.method),
+        ).toEqual(["initialize", method, "authenticate", method]);
+      } finally {
+        await client.dispose();
+      }
+    },
+  );
+
   it("does not authenticate or replay session configuration after auth_required", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/set_config_option",
     ]);
     const client = new AcpClient({ spawn: () => child });
-    const pending = client.setConfigOption({
-      sessionId: "session-config-auth",
-      configId: "model",
-      value: "grok-4.5",
-    });
-    const rejection = expect(pending).rejects.toMatchObject({
-      name: "AcpJsonRpcError",
-      rpcCode: -32000,
-      method: "session/set_config_option",
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    const request = child.requests.find(
-      (message) =>
-        "method" in message && message.method === "session/set_config_option",
-    ) as JsonRpcRequest;
-    child.send({
-      jsonrpc: "2.0",
-      id: request.id,
-      error: { code: -32000, message: "Authentication required" },
-    });
+    try {
+      const pending = client.setConfigOption({
+        sessionId: "session-config-auth",
+        configId: "model",
+        value: "grok-4.5",
+      });
+      const rejection = expect(pending).rejects.toMatchObject({
+        name: "AcpJsonRpcError",
+        rpcCode: -32000,
+        method: "session/set_config_option",
+      });
+      await vi.waitFor(() =>
+        expect(
+          child.requests.some(
+            (message) =>
+              "method" in message &&
+              "id" in message &&
+              message.method === "session/set_config_option",
+          ),
+        ).toBe(true),
+      );
+      const request = child.requests.find(
+        (message) =>
+          "method" in message &&
+          "id" in message &&
+          message.method === "session/set_config_option",
+      );
+      expect(request).toBeDefined();
+      if (!request || !("id" in request)) {
+        throw new Error("Expected a session/set_config_option request.");
+      }
+      child.send({
+        jsonrpc: "2.0",
+        id: request.id,
+        error: { code: -32000, message: "Authentication required" },
+      });
 
-    await rejection;
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(
-      child.requests
-        .filter((message) => "method" in message)
-        .map((message) => message.method),
-    ).toEqual(["initialize", "session/set_config_option"]);
-    await client.dispose();
+      await rejection;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(
+        child.requests
+          .filter((message) => "method" in message)
+          .map((message) => message.method),
+      ).toEqual(["initialize", "session/set_config_option"]);
+    } finally {
+      await client.dispose();
+    }
   });
 
   it("replays text-only ACP with correlated results, updates, and extensions", async () => {
@@ -1592,7 +1666,7 @@ describe("AcpClient failures", () => {
     await client.dispose();
   });
 
-  it("preserves token-refresh internal errors from authenticate", async () => {
+  it("wraps token-refresh internal errors from authenticate", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "authenticate",
     ]);
@@ -1609,11 +1683,15 @@ describe("AcpClient failures", () => {
     });
 
     await expect(pending).rejects.toMatchObject({
-      name: "AcpJsonRpcError",
-      code: "JSON_RPC_ERROR",
-      rpcCode: -32603,
-      rpcMessage: "token refresh failed",
-      method: "authenticate",
+      name: "AcpAuthenticationError",
+      code: "AUTHENTICATION_FAILED",
+      cause: {
+        name: "AcpJsonRpcError",
+        code: "JSON_RPC_ERROR",
+        rpcCode: -32603,
+        rpcMessage: "token refresh failed",
+        method: "authenticate",
+      },
     });
     await client.dispose();
   });

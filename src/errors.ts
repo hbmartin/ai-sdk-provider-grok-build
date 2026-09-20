@@ -1,5 +1,9 @@
 import { AISDKError, APICallError, LoadAPIKeyError } from "@ai-sdk/provider";
 import {
+  GROK_AUTHENTICATION_REMEDIATION,
+  JSON_RPC_INTERNAL_ERROR_CODE,
+} from "./acp/authentication.js";
+import {
   AcpAuthenticationError,
   AcpError,
   AcpJsonRpcError,
@@ -153,7 +157,7 @@ export function mapAcpError(
   }
   if (isAcpAuthenticationRpcError(error)) {
     return createGrokBuildAuthenticationError(
-      `${error.message} Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY.`,
+      `${error.message}\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
     );
   }
 
@@ -176,7 +180,8 @@ export function mapAcpError(
     !options.postDispatch &&
     (error instanceof AcpTimeoutError ||
       error instanceof AcpProcessExitError ||
-      (error instanceof AcpJsonRpcError && error.rpcCode === -32603));
+      (error instanceof AcpJsonRpcError &&
+        error.rpcCode === JSON_RPC_INTERNAL_ERROR_CODE));
 
   return new APICallError({
     message:

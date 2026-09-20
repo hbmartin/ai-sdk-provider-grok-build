@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 import { abortError, waitAbortably } from "../abort.js";
 import { isRecord } from "../type-guards.js";
+import { GROK_AUTHENTICATION_REMEDIATION } from "./authentication.js";
 import {
   AcpAuthenticationError,
   AcpError,
@@ -573,7 +574,7 @@ export class AcpClient {
     } catch (error) {
       if (isAcpAuthenticationRpcError(error)) {
         throw new AcpAuthenticationError(
-          `Grok authentication with method '${methodId}' failed. Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY as an alternative.`,
+          `Grok authentication with method '${methodId}' failed.\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
           { cause: error, stderr: this.stderr, code: "AUTHENTICATION_FAILED" },
         );
       }
@@ -614,7 +615,7 @@ export class AcpClient {
     } catch (error) {
       if (isAcpAuthenticationRpcError(error)) {
         throw new AcpAuthenticationError(
-          "Grok requires authentication. Run 'grok login' for cached subscription authentication or configure XAI_API_KEY.",
+          `Grok requires authentication.\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
           { cause: error, stderr: this.stderr },
         );
       }

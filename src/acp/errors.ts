@@ -1,4 +1,9 @@
 import type { JsonRpcErrorObject, JsonValue } from "./protocol.js";
+import {
+  ACP_AUTHENTICATION_REQUIRED_CODE,
+  JSON_RPC_INTERNAL_ERROR_CODE,
+  isLegacyGrokAuthenticationRpcFailure,
+} from "./authentication.js";
 
 export interface AcpErrorOptions {
   code?: string;
@@ -106,7 +111,12 @@ export class AcpJsonRpcError extends AcpProtocolError {
 export function isAcpAuthenticationRpcError(
   error: unknown,
 ): error is AcpJsonRpcError {
-  return error instanceof AcpJsonRpcError && error.rpcCode === -32000;
+  return (
+    error instanceof AcpJsonRpcError &&
+    (error.rpcCode === ACP_AUTHENTICATION_REQUIRED_CODE ||
+      (error.rpcCode === JSON_RPC_INTERNAL_ERROR_CODE &&
+        isLegacyGrokAuthenticationRpcFailure(error.method, error.rpcMessage)))
+  );
 }
 
 export class AcpTimeoutError extends AcpError {

@@ -63,6 +63,32 @@ describe("mapAcpError", () => {
       expect(mapped.message).toContain("Upstream authentication detail");
       expect(mapped.message).toContain("grok login");
       expect(mapped.message).toContain("XAI_API_KEY");
+      expect(mapped.message).toContain(
+        "Upstream authentication detail\n\nRun 'grok login'",
+      );
+      expect(mapped.message.match(/grok login/g)).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    "authenticate",
+    "initialize",
+    "session/new",
+    "session/load",
+    "session/set_config_option",
+  ])(
+    "maps bounded legacy token-refresh failures from %s to the auth surface",
+    (method) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError(method, {
+          code: -32603,
+          message: "token refresh failed",
+        }),
+      );
+
+      expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+      expect(mapped).not.toBeInstanceOf(APICallError);
+      expect(mapped.message).toContain("grok login");
     },
   );
 
@@ -73,10 +99,9 @@ describe("mapAcpError", () => {
     "Error: Unauthenticated.",
     "Internal error: Unauthorized: token expired",
     "Unauthenticated: please log in",
-    "Invalid token at position 17",
-    "HTTP 401 Unauthorized",
+    "Invalid access token",
   ])(
-    "does not infer ACP authentication from internal-error text: %s",
+    "recognizes a bounded legacy ACP authentication diagnostic: %s",
     (message) => {
       const mapped = mapAcpError(
         new AcpJsonRpcError("initialize", {
@@ -84,12 +109,31 @@ describe("mapAcpError", () => {
           message,
         }),
       );
+      expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+      expect(mapped).not.toBeInstanceOf(APICallError);
+    },
+  );
+
+  it.each(["Invalid token at position 17", "HTTP 401 Unauthorized"])(
+    "keeps an unrecognized internal-error diagnostic retryable: %s",
+    (message) => {
+      const mapped = mapAcpError(
+        new AcpJsonRpcError("initialize", {
+          code: -32603,
+          message,
+        }),
+      );
+
       expect(mapped).toBeInstanceOf(APICallError);
+      expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
       expect(mapped).toMatchObject({ isRetryable: true });
     },
   );
 
   it.each([
+    "token refresh failed",
+    "Login is required",
+    "Unauthorized",
     "Invalid token at position 17",
     "MCP server 'notion' failed: Authentication required",
     "HTTP 401 Unauthorized",
@@ -116,6 +160,19 @@ describe("mapAcpError", () => {
       });
     },
   );
+
+  it("does not infer legacy authentication for an unknown method", () => {
+    const mapped = mapAcpError(
+      new AcpJsonRpcError("future/request", {
+        code: -32603,
+        message: "token refresh failed",
+      }),
+    );
+
+    expect(mapped).toBeInstanceOf(APICallError);
+    expect(mapped).not.toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped).toMatchObject({ isRetryable: true });
+  });
 
   it("maps pre-dispatch configuration auth_required to actionable guidance", () => {
     const mapped = mapAcpError(
