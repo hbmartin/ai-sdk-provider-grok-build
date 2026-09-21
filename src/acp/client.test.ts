@@ -344,6 +344,77 @@ describe("AcpClient fixture replay", () => {
     },
   );
 
+  it.each(["session/new", "session/load"] as const)(
+    "preserves the original %s auth failure when Grok advertises no authentication methods",
+    async (method) => {
+      const child = new FixtureChild(readFixture("config-options-1x.jsonl"), [
+        method,
+      ]);
+      const client = new AcpClient({ spawn: () => child });
+
+      try {
+        const pending =
+          method === "session/new"
+            ? client.newSession({ cwd: "/fixture", mcpServers: [] })
+            : client.loadSession({
+                sessionId: "existing-session",
+                cwd: "/fixture",
+                mcpServers: [],
+              });
+        void pending.catch(() => undefined);
+        await vi.waitFor(() => {
+          expect(
+            child.requests.filter(
+              (request) => "method" in request && request.method === method,
+            ),
+          ).toHaveLength(1);
+        });
+        const request = child.requests.find(
+          (message): message is JsonRpcRequest =>
+            "method" in message && "id" in message && message.method === method,
+        );
+        expect(request).toBeDefined();
+        if (!request) throw new Error(`Expected a ${method} request.`);
+        child.send({
+          jsonrpc: "2.0",
+          id: request.id,
+          error: { code: -32603, message: "token refresh failed" },
+        });
+
+        const error = await pending.catch((value: unknown) => value);
+        expect(error).toMatchObject({
+          name: "AcpAuthenticationError",
+          code: "AUTHENTICATION_FAILED",
+          cause: {
+            name: "AcpJsonRpcError",
+            code: "JSON_RPC_ERROR",
+            rpcCode: -32603,
+            rpcMessage: "token refresh failed",
+            method,
+          },
+        });
+        expect(error).toBeInstanceOf(Error);
+        if (error instanceof Error) {
+          expect(error.message).toContain(method);
+          expect(error.message).toContain("-32603");
+          expect(error.message).toContain("token refresh failed");
+          expect(error.message).toContain("grok login");
+          expect(error.message).toContain("apiKey");
+          expect(error.message).toContain("authMethod");
+          expect(error.message).toContain("api_key");
+          expect(error.message).toContain("XAI_API_KEY");
+        }
+        expect(
+          child.requests
+            .filter((message) => "method" in message)
+            .map((message) => message.method),
+        ).toEqual(["initialize", method]);
+      } finally {
+        await client.dispose();
+      }
+    },
+  );
+
   it("does not authenticate or replay session configuration after auth_required", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "session/set_config_option",
@@ -1636,6 +1707,8 @@ describe("AcpClient failures", () => {
         expect(error.message).toContain("cached_token");
         expect(error.message).toContain("authMethod");
         expect(error.message).toContain("grok login");
+        expect(error.message).toContain("apiKey");
+        expect(error.message).toContain("api_key");
         expect(error.message).toContain("XAI_API_KEY");
       }
     } finally {

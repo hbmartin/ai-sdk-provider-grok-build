@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 import { abortError, waitAbortably } from "../abort.js";
 import { isRecord } from "../type-guards.js";
-import { GROK_AUTHENTICATION_REMEDIATION } from "./authentication.js";
+import { withGrokAuthenticationRemediation } from "./authentication.js";
 import {
   AcpAuthenticationError,
   AcpError,
@@ -559,11 +559,12 @@ export class AcpClient {
       (method) => method.id === methodId,
     );
     if (!advertised) {
-      const availableMethods =
-        initialized.authMethods.map((method) => method.id).join(", ") ||
-        "(none)";
+      const unavailableMessage =
+        initialized.authMethods.length === 0
+          ? `Grok did not advertise authentication method '${methodId}' and advertised no authentication methods.`
+          : `Grok did not advertise authentication method '${methodId}'. Available methods: ${initialized.authMethods.map((method) => method.id).join(", ")}. Configure 'authMethod' to one of the advertised methods.`;
       throw new AcpAuthenticationError(
-        `Grok did not advertise authentication method '${methodId}'. Available methods: ${availableMethods}. Configure 'authMethod' to one of the advertised methods. For cached authentication, run 'grok login'; alternatively, configure XAI_API_KEY.`,
+        withGrokAuthenticationRemediation(unavailableMessage),
         { stderr: this.stderr, code: "AUTH_METHOD_NOT_AVAILABLE" },
       );
     }
@@ -577,7 +578,9 @@ export class AcpClient {
     } catch (error) {
       if (isAcpAuthenticationRpcError(error)) {
         throw new AcpAuthenticationError(
-          `Grok authentication with method '${methodId}' failed.\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
+          withGrokAuthenticationRemediation(
+            `Grok authentication with method '${methodId}' failed.\n${error.message}`,
+          ),
           { cause: error, stderr: this.stderr, code: "AUTHENTICATION_FAILED" },
         );
       }
@@ -616,13 +619,7 @@ export class AcpClient {
         signal,
       );
     } catch (error) {
-      if (isAcpAuthenticationRpcError(error)) {
-        throw new AcpAuthenticationError(
-          `Grok requires authentication.\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
-          { cause: error, stderr: this.stderr },
-        );
-      }
-      throw error;
+      throw this.withSessionAuthenticationGuidance(error);
     }
   }
 
@@ -630,25 +627,29 @@ export class AcpClient {
     params: AcpLoadSessionParams,
     signal?: AbortSignal,
   ): Promise<AcpLoadSessionResult> {
-    const initialized = await this.initialize(signal);
-    if (!initialized.agentCapabilities.loadSession) {
-      throw new AcpProtocolError(
-        "Grok did not advertise the ACP 'loadSession' capability.",
-        {
-          code: "CAPABILITY_NOT_SUPPORTED",
-        },
+    try {
+      const initialized = await this.initialize(signal);
+      if (!initialized.agentCapabilities.loadSession) {
+        throw new AcpProtocolError(
+          "Grok did not advertise the ACP 'loadSession' capability.",
+          {
+            code: "CAPABILITY_NOT_SUPPORTED",
+          },
+        );
+      }
+      return await this.enqueueSessionOperation(
+        params.sessionId,
+        signal,
+        async () =>
+          await this.requestSessionWithAuthenticationRetry(
+            "session/load",
+            params,
+            signal,
+          ),
       );
+    } catch (error) {
+      throw this.withSessionAuthenticationGuidance(error);
     }
-    return await this.enqueueSessionOperation(
-      params.sessionId,
-      signal,
-      async () =>
-        await this.requestSessionWithAuthenticationRetry(
-          "session/load",
-          params,
-          signal,
-        ),
-    );
   }
 
   async setConfigOption(
@@ -812,7 +813,7 @@ export class AcpClient {
     params: AcpRequestMap[Method]["params"],
     signal?: AbortSignal,
   ): Promise<AcpRequestMap[Method]["result"]> {
-    await this.initialize(signal);
+    const initialized = await this.initialize(signal);
     try {
       return await this.requestInternal(
         method,
@@ -823,6 +824,11 @@ export class AcpClient {
     } catch (error) {
       if (!isAcpAuthenticationRpcError(error) || this.authMethod === false)
         throw error;
+      if (
+        !initialized.authMethods.some((method) => method.id === this.authMethod)
+      ) {
+        throw error;
+      }
       await this.authenticate(this.authMethod, signal);
       return await this.requestInternal(
         method,
@@ -831,6 +837,16 @@ export class AcpClient {
         signal,
       );
     }
+  }
+
+  private withSessionAuthenticationGuidance(error: unknown): unknown {
+    if (!isAcpAuthenticationRpcError(error)) return error;
+    return new AcpAuthenticationError(
+      withGrokAuthenticationRemediation(
+        `Grok requires authentication.\n${error.message}`,
+      ),
+      { cause: error, stderr: this.stderr },
+    );
   }
 
   private async disposeInternal(): Promise<void> {

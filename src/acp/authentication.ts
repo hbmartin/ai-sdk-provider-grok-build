@@ -2,7 +2,18 @@ export const ACP_AUTHENTICATION_REQUIRED_CODE = -32000;
 export const JSON_RPC_INTERNAL_ERROR_CODE = -32603;
 
 export const GROK_AUTHENTICATION_REMEDIATION =
-  "Run 'grok login' to refresh the cached CLI login, or configure XAI_API_KEY.";
+  "Run 'grok login' to refresh the cached CLI login. To use API-key authentication, set the provider 'apiKey' option, or set 'authMethod' to 'api_key' together with XAI_API_KEY.";
+
+export function withGrokAuthenticationRemediation(message: string): string {
+  const diagnostic = message
+    .split(GROK_AUTHENTICATION_REMEDIATION)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("\n");
+  return diagnostic
+    ? `${diagnostic}\n\n${GROK_AUTHENTICATION_REMEDIATION}`
+    : GROK_AUTHENTICATION_REMEDIATION;
+}
 
 const LEGACY_AUTHENTICATION_RPC_METHODS = new Set([
   "authenticate",

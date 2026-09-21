@@ -8,6 +8,7 @@ import {
   AcpProtocolError,
   AcpSpawnError,
 } from "./acp/errors.js";
+import { GROK_AUTHENTICATION_REMEDIATION } from "./acp/authentication.js";
 import {
   GrokCliError,
   isMissingExecutableError,
@@ -25,18 +26,38 @@ describe("mapAcpError", () => {
     expect(mapped.message).toContain("grok login");
   });
 
-  it("preserves auth-method recovery guidance on the AI SDK authentication surface", () => {
+  it("preserves ACP authentication diagnostics in the AI SDK error message", () => {
+    const cause = new AcpJsonRpcError("session/new", {
+      code: -32603,
+      message: "token refresh failed",
+    });
     const mapped = mapAcpError(
       new AcpAuthenticationError(
-        "Authentication method 'unsupported_method' is unavailable. Configure 'authMethod' to an advertised method, run 'grok login', or configure XAI_API_KEY.",
-        { code: "AUTH_METHOD_NOT_AVAILABLE" },
+        `${cause.message}\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
+        {
+          cause,
+          code: "AUTHENTICATION_FAILED",
+          stderr: "\u001b[31mrefresh worker failed\u0000\u001b[0m\n",
+        },
       ),
     );
 
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped.message).toContain("session/new");
+    expect(mapped.message).toContain("-32603");
+    expect(mapped.message).toContain("token refresh failed");
+    expect(mapped.message).toContain(
+      "Provider error code: AUTHENTICATION_FAILED.",
+    );
+    expect(mapped.message).toContain("Stderr tail: refresh worker failed");
+    expect(mapped.message).not.toContain("\u001b");
+    expect(mapped.message).not.toContain("\u0000");
     expect(mapped.message).toContain("authMethod");
+    expect(mapped.message).toContain("api_key");
     expect(mapped.message).toContain("grok login");
     expect(mapped.message).toContain("XAI_API_KEY");
+    expect(mapped.message.match(/token refresh failed/g)).toHaveLength(1);
+    expect(mapped.message.match(/grok login/g)).toHaveLength(1);
   });
 
   it("preserves ENOENT spawn diagnostics in a non-retryable APICallError", () => {
@@ -77,8 +98,8 @@ describe("mapAcpError", () => {
       expect(mapped.message).toContain("Upstream authentication detail");
       expect(mapped.message).toContain("grok login");
       expect(mapped.message).toContain("XAI_API_KEY");
-      expect(mapped.message).toContain(
-        "Upstream authentication detail\n\nRun 'grok login'",
+      expect(mapped.message).toMatch(
+        /Upstream authentication detail[\s\S]+Run 'grok login'/,
       );
       expect(mapped.message.match(/grok login/g)).toHaveLength(1);
     },

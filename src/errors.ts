@@ -1,7 +1,7 @@
 import { AISDKError, APICallError, LoadAPIKeyError } from "@ai-sdk/provider";
 import {
-  GROK_AUTHENTICATION_REMEDIATION,
   JSON_RPC_INTERNAL_ERROR_CODE,
+  withGrokAuthenticationRemediation,
 } from "./acp/authentication.js";
 import {
   AcpAuthenticationError,
@@ -11,6 +11,7 @@ import {
   AcpSpawnError,
   AcpTimeoutError,
   isAcpAuthenticationRpcError,
+  stderrTail,
   stripAnsiEscapeSequences,
 } from "./acp/errors.js";
 
@@ -49,6 +50,23 @@ export function createGrokBuildAuthenticationError(
   message: string,
 ): LoadAPIKeyError {
   return new LoadAPIKeyError({ message });
+}
+
+function formatAcpAuthenticationError(error: AcpError): string {
+  const details = [error.message];
+  if (error.code && !error.message.includes(error.code)) {
+    details.push(`Provider error code: ${error.code}.`);
+  }
+  const causeMessage =
+    error.cause instanceof Error ? error.cause.message : undefined;
+  if (causeMessage && !error.message.includes(causeMessage)) {
+    details.push(`Cause: ${causeMessage}`);
+  }
+  const tail = error.stderr ? stderrTail(error.stderr) : "";
+  if (tail && !error.message.includes(tail)) {
+    details.push(`Stderr tail: ${tail}`);
+  }
+  return withGrokAuthenticationRemediation(details.join("\n"));
 }
 
 const STRONG_AUTHENTICATION_FAILURE_DIAGNOSTICS = [
@@ -153,11 +171,13 @@ export function mapAcpError(
     return error;
   }
   if (error instanceof AcpAuthenticationError) {
-    return createGrokBuildAuthenticationError(error.message);
+    return createGrokBuildAuthenticationError(
+      formatAcpAuthenticationError(error),
+    );
   }
   if (isAcpAuthenticationRpcError(error)) {
     return createGrokBuildAuthenticationError(
-      `${error.message}\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
+      formatAcpAuthenticationError(error),
     );
   }
 
