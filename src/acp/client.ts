@@ -14,6 +14,7 @@ import {
   AcpProtocolError,
   AcpSpawnError,
   AcpTimeoutError,
+  cloneAcpErrorWithContext,
   isAcpAuthenticationRpcError,
   stderrTail,
 } from "./errors.js";
@@ -41,7 +42,7 @@ import type {
   AcpStopReason,
   AcpWriteTextFileParams,
   AcpWriteTextFileResult,
-  JsonRpcFailure,
+  JsonRpcErrorObject,
   JsonRpcId,
   JsonRpcRequest,
   JsonRpcSuccess,
@@ -328,26 +329,35 @@ function authMethodNotAvailableError(
   return new AcpAuthenticationError(message, {
     cause,
     code: "AUTH_METHOD_NOT_AVAILABLE",
+    authenticationMethod: methodId,
+    availableAuthenticationMethods: initialized.authMethods.map(
+      (method) => method.id,
+    ),
   });
 }
 
-function attachAuthenticationRetryCause(
+function withAuthenticationRetryContext(
   retryError: unknown,
   initialError: AcpJsonRpcError,
+  signal?: AbortSignal,
 ): unknown {
-  if (!(retryError instanceof Error)) return retryError;
-  const causes: unknown[] = [initialError];
-  if (retryError.cause !== undefined) causes.push(retryError.cause);
-  Object.defineProperty(retryError, "cause", {
-    configurable: true,
-    enumerable: true,
-    value: new AggregateError(
-      causes,
+  if (signal?.aborted && retryError === signal.reason) return retryError;
+  if (!(retryError instanceof AcpError)) return retryError;
+  return cloneAcpErrorWithContext(retryError, {
+    cause: new AggregateError(
+      [initialError, retryError],
       "ACP authentication retry failed after the initial session authentication failure.",
     ),
-    writable: true,
   });
-  return retryError;
+}
+
+function isJsonRpcErrorObject(value: unknown): value is JsonRpcErrorObject {
+  return (
+    isRecord(value) &&
+    typeof value.code === "number" &&
+    Number.isInteger(value.code) &&
+    typeof value.message === "string"
+  );
 }
 
 function sessionIdFromParams(params: unknown): string | undefined {
@@ -609,7 +619,14 @@ export class AcpClient {
       if (isAcpAuthenticationRpcError(error)) {
         throw new AcpAuthenticationError(
           `Grok authentication with method '${methodId}' failed.\n${error.message}`,
-          { cause: error, code: "AUTHENTICATION_FAILED" },
+          {
+            cause: error,
+            code: "AUTHENTICATION_FAILED",
+            authenticationMethod: methodId,
+            availableAuthenticationMethods: initialized.authMethods.map(
+              (method) => method.id,
+            ),
+          },
         );
       }
       throw error;
@@ -797,37 +814,43 @@ export class AcpClient {
 
   private async initializeInternal(): Promise<AcpInitializeResult> {
     this.start();
-    const result = await this.requestInternal(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: {
-            readTextFile:
-              (this.fileSystem.readTextFile !== undefined &&
-                this.fileSystem.readTextFile !== false) ||
-              this.requestHandlers.has("fs/read_text_file"),
-            writeTextFile:
-              (this.fileSystem.writeTextFile !== undefined &&
-                this.fileSystem.writeTextFile !== false) ||
-              this.requestHandlers.has("fs/write_text_file"),
+    try {
+      const result = await this.requestInternal(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: {
+              readTextFile:
+                (this.fileSystem.readTextFile !== undefined &&
+                  this.fileSystem.readTextFile !== false) ||
+                this.requestHandlers.has("fs/read_text_file"),
+              writeTextFile:
+                (this.fileSystem.writeTextFile !== undefined &&
+                  this.fileSystem.writeTextFile !== false) ||
+                this.requestHandlers.has("fs/write_text_file"),
+            },
+            terminal: false,
           },
-          terminal: false,
         },
-      },
-      this.requestTimeoutMs,
-      undefined,
-    );
-
-    if (result.protocolVersion !== 1) {
-      throw new AcpProtocolError(
-        `Unsupported ACP protocol version ${result.protocolVersion}; this provider requires version 1.`,
-        { code: "UNSUPPORTED_PROTOCOL_VERSION" },
+        this.requestTimeoutMs,
+        undefined,
       );
-    }
 
-    this.initialized = result;
-    return result;
+      if (result.protocolVersion !== 1) {
+        throw new AcpProtocolError(
+          `Unsupported ACP protocol version ${result.protocolVersion}; this provider requires version 1.`,
+          { code: "UNSUPPORTED_PROTOCOL_VERSION" },
+        );
+      }
+
+      this.initialized = result;
+      return result;
+    } catch (error) {
+      throw error instanceof AcpError && this.stderr
+        ? cloneAcpErrorWithContext(error, { stderr: this.stderr })
+        : error;
+    }
   }
 
   private async requestSessionWithAuthenticationRetry<
@@ -861,14 +884,18 @@ export class AcpClient {
       try {
         await this.authenticate(this.authMethod, signal);
       } catch (retryError) {
-        throw attachAuthenticationRetryCause(retryError, error);
+        throw withAuthenticationRetryContext(retryError, error, signal);
       }
-      return await this.requestInternal(
-        method,
-        params,
-        this.requestTimeoutMs,
-        signal,
-      );
+      try {
+        return await this.requestInternal(
+          method,
+          params,
+          this.requestTimeoutMs,
+          signal,
+        );
+      } catch (retryError) {
+        throw withAuthenticationRetryContext(retryError, error, signal);
+      }
     }
   }
 
@@ -876,7 +903,14 @@ export class AcpClient {
     if (!isAcpAuthenticationRpcError(error)) return error;
     return new AcpAuthenticationError(
       `Grok requires authentication.\n${error.message}`,
-      { cause: error },
+      {
+        cause: error,
+        authenticationMethod:
+          typeof this.authMethod === "string" ? this.authMethod : undefined,
+        availableAuthenticationMethods: this.initialized?.authMethods.map(
+          (method) => method.id,
+        ),
+      },
     );
   }
 
@@ -1313,14 +1347,11 @@ export class AcpClient {
     try {
       message = JSON.parse(line) as unknown;
     } catch (error) {
-      throw new AcpProtocolError(
-        `Invalid JSON from Grok ACP stdout: ${line.slice(0, 200)}`,
-        {
-          cause: error,
-          data: unterminatedAtEof ? { unterminatedAtEof: true } : undefined,
-          stderr: this.stderr,
-        },
-      );
+      throw new AcpProtocolError("Invalid JSON from Grok ACP stdout.", {
+        cause: error,
+        data: unterminatedAtEof ? { unterminatedAtEof: true } : undefined,
+        stderr: this.stderr,
+      });
     }
     if (!isRecord(message)) {
       throw new AcpProtocolError(
@@ -1363,8 +1394,12 @@ export class AcpClient {
     pending.responseReceived = true;
 
     if ("error" in record) {
-      const failure = record as unknown as JsonRpcFailure;
-      const error = new AcpJsonRpcError(pending.method, failure.error);
+      const error = isJsonRpcErrorObject(record.error)
+        ? new AcpJsonRpcError(pending.method, record.error)
+        : new AcpProtocolError(
+            `Grok ACP returned a malformed JSON-RPC error for '${pending.method}'.`,
+            { data: record.error as JsonValue },
+          );
       const callbackBarrier = this.responseCallbackBarrier(pending, undefined);
       void callbackBarrier.then(() => {
         this.settlePendingRequest(id, pending, () => pending.reject(error));

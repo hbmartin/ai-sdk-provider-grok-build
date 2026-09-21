@@ -1,5 +1,8 @@
 import type { JsonRpcErrorObject, JsonValue } from "./protocol.js";
-import { redactSensitiveData } from "../redact.js";
+import {
+  redactSensitiveData,
+  redactSensitiveDiagnosticData,
+} from "../redact.js";
 import {
   ACP_AUTHENTICATION_REQUIRED_CODE,
   JSON_RPC_INTERNAL_ERROR_CODE,
@@ -25,28 +28,60 @@ export function stripAnsiEscapeSequences(raw: string): string {
 
 const MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS = 600;
 const MAX_PUBLIC_DIAGNOSTIC_LINES = 5;
+const MAX_DIAGNOSTIC_LINE_WORK_CODE_POINTS =
+  MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS * 2;
+const SANITIZED_STDERR = Symbol("sanitized-stderr");
 
-function sanitizedDiagnosticLines(raw: string): string[] {
-  const normalized = stripAnsiEscapeSequences(raw)
-    .split(/\r\n|\r|\n|\u2028|\u2029/)
-    .map((line) =>
-      Array.from(line)
-        .filter((character) => {
-          const codePoint = character.codePointAt(0) ?? 0;
-          return (
-            codePoint >= 0x20 &&
-            codePoint !== 0x7f &&
-            (codePoint < 0x80 || codePoint > 0x9f)
-          );
-        })
-        .join("")
-        .trim(),
-    );
-  const redacted = redactSensitiveData(normalized.join("\n"));
-  return (typeof redacted === "string" ? redacted : "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+interface SanitizedStderrDetails {
+  multiline: string;
+  inline: string;
+}
+
+type InternalAcpErrorOptions = AcpErrorOptions & {
+  [SANITIZED_STDERR]?: SanitizedStderrDetails;
+};
+
+function normalizeDiagnosticLine(
+  line: string,
+  selection: "start" | "end",
+): string {
+  const codePoints = Array.from(line);
+  const bounded =
+    codePoints.length <= MAX_DIAGNOSTIC_LINE_WORK_CODE_POINTS
+      ? line
+      : selection === "start"
+        ? `${codePoints
+            .slice(0, MAX_DIAGNOSTIC_LINE_WORK_CODE_POINTS - 1)
+            .join("")}…`
+        : `…${codePoints
+            .slice(-(MAX_DIAGNOSTIC_LINE_WORK_CODE_POINTS - 1))
+            .join("")}`;
+  return bounded
+    .replace(
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f-\u009f]/g,
+      " ",
+    )
+    .trim();
+}
+
+export function sanitizeDiagnosticLines(
+  raw: string,
+  selection: "start" | "end" = "start",
+): string[] {
+  const split = stripAnsiEscapeSequences(raw).split(/\r\n|\r|\n|\u2028|\u2029/);
+  const candidates = selection === "start" ? split : split.reverse();
+  const selected: string[] = [];
+  for (const line of candidates) {
+    const normalized = normalizeDiagnosticLine(line, selection);
+    if (!normalized) continue;
+    const redacted = redactSensitiveData(normalized);
+    if (typeof redacted === "string" && redacted.trim()) {
+      selected.push(redacted.trim());
+      if (selected.length === MAX_PUBLIC_DIAGNOSTIC_LINES) break;
+    }
+  }
+  return selection === "start" ? selected : selected.reverse();
 }
 
 function limitDiagnosticStart(raw: string): string {
@@ -58,35 +93,30 @@ function limitDiagnosticStart(raw: string): string {
 
 /** Sanitizes an agent-provided diagnostic while retaining its leading context. */
 export function sanitizeDiagnosticMessage(raw: string): string {
-  return limitDiagnosticStart(
-    sanitizedDiagnosticLines(raw)
-      .slice(0, MAX_PUBLIC_DIAGNOSTIC_LINES)
-      .join("; "),
-  );
+  return limitDiagnosticStart(sanitizeDiagnosticLines(raw, "start").join("; "));
 }
 
-function sanitizeStderr(raw: string): string {
-  const hasTrailingLineBreak = /(?:\r\n|\r|\n|\u2028|\u2029)$/.test(raw);
-  const lines = sanitizedDiagnosticLines(raw).slice(
-    -MAX_PUBLIC_DIAGNOSTIC_LINES,
-  );
-  const value = `${lines.join("\n")}${
-    hasTrailingLineBreak && lines.length > 0 ? "\n" : ""
-  }`;
-  const codePoints = Array.from(value);
+function limitDiagnosticEnd(raw: string): string {
+  const codePoints = Array.from(raw);
   return codePoints.length > MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS
     ? `…${codePoints.slice(-(MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS - 1)).join("")}`
-    : value;
+    : raw;
+}
+
+export function sanitizeStderrDetails(raw: string): SanitizedStderrDetails {
+  const hasTrailingLineBreak = /(?:\r\n|\r|\n|\u2028|\u2029)$/.test(raw);
+  const lines = sanitizeDiagnosticLines(raw, "end");
+  const multiline = `${lines.join("\n")}${
+    hasTrailingLineBreak && lines.length > 0 ? "\n" : ""
+  }`;
+  return {
+    multiline: limitDiagnosticEnd(multiline),
+    inline: limitDiagnosticEnd(lines.join("; ")),
+  };
 }
 
 export function stderrTail(raw: string): string {
-  const lines = sanitizedDiagnosticLines(raw)
-    .slice(-MAX_PUBLIC_DIAGNOSTIC_LINES)
-    .join("; ");
-  const codePoints = Array.from(lines);
-  return codePoints.length > MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS
-    ? `…${codePoints.slice(-(MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS - 1)).join("")}`
-    : lines;
+  return sanitizeStderrDetails(raw).inline;
 }
 
 export class AcpError extends Error {
@@ -97,26 +127,39 @@ export class AcpError extends Error {
   readonly data?: JsonValue;
 
   constructor(message: string, options: AcpErrorOptions = {}) {
-    super(message, { cause: options.cause });
+    super(sanitizeDiagnosticMessage(message), { cause: options.cause });
     this.name = "AcpError";
     this.code = options.code;
-    const sanitizedStderr = options.stderr
-      ? sanitizeStderr(options.stderr)
-      : "";
-    this.stderr = sanitizedStderr || undefined;
+    const internalOptions = options as InternalAcpErrorOptions;
+    const sanitizedStderr =
+      internalOptions[SANITIZED_STDERR] ??
+      (options.stderr ? sanitizeStderrDetails(options.stderr) : undefined);
+    this.stderr = sanitizedStderr?.multiline || undefined;
     this.exitCode = options.exitCode;
     this.signal = options.signal;
-    this.data = options.data;
+    this.data = redactSensitiveDiagnosticData(options.data);
   }
 }
 
+export interface AcpAuthenticationErrorOptions extends AcpErrorOptions {
+  authenticationMethod?: string;
+  availableAuthenticationMethods?: readonly string[];
+}
+
 export class AcpAuthenticationError extends AcpError {
-  constructor(message: string, options: AcpErrorOptions = {}) {
-    super(sanitizeDiagnosticMessage(message), {
+  readonly authenticationMethod?: string;
+  readonly availableAuthenticationMethods?: readonly string[];
+
+  constructor(message: string, options: AcpAuthenticationErrorOptions = {}) {
+    super(message, {
       ...options,
       code: options.code ?? "AUTHENTICATION_FAILED",
     });
     this.name = "AcpAuthenticationError";
+    this.authenticationMethod = options.authenticationMethod;
+    this.availableAuthenticationMethods = options.availableAuthenticationMethods
+      ? [...options.availableAuthenticationMethods]
+      : undefined;
   }
 }
 
@@ -137,6 +180,7 @@ export class AcpProtocolError extends AcpError {
 export class AcpJsonRpcError extends AcpProtocolError {
   readonly rpcCode: number;
   readonly rpcMessage: string;
+  readonly rpcDiagnostics: readonly string[];
   readonly method: string;
 
   constructor(
@@ -144,15 +188,17 @@ export class AcpJsonRpcError extends AcpProtocolError {
     error: JsonRpcErrorObject,
     options: AcpErrorOptions = {},
   ) {
-    const rpcMessage = sanitizeDiagnosticMessage(error.message);
+    const rpcDiagnostics = sanitizeDiagnosticLines(error.message, "start");
+    const rpcMessage = limitDiagnosticStart(rpcDiagnostics.join("; "));
     super(`ACP request '${method}' failed (${error.code}): ${rpcMessage}`, {
       ...options,
       code: "JSON_RPC_ERROR",
-      data: redactSensitiveData(error.data),
+      data: error.data,
     });
     this.name = "AcpJsonRpcError";
     this.rpcCode = error.code;
     this.rpcMessage = rpcMessage;
+    this.rpcDiagnostics = rpcDiagnostics;
     this.method = method;
   }
 }
@@ -165,7 +211,10 @@ export function isAcpAuthenticationRpcError(
     error instanceof AcpJsonRpcError &&
     (error.rpcCode === ACP_AUTHENTICATION_REQUIRED_CODE ||
       (error.rpcCode === JSON_RPC_INTERNAL_ERROR_CODE &&
-        isLegacyGrokAuthenticationRpcFailure(error.method, error.rpcMessage)))
+        isLegacyGrokAuthenticationRpcFailure(
+          error.method,
+          error.rpcDiagnostics,
+        )))
   );
 }
 
@@ -197,16 +246,20 @@ export class AcpProcessExitError extends AcpError {
     const status = signal
       ? `signal ${signal}`
       : `exit code ${String(exitCode)}`;
-    const tail = options.stderr ? stderrTail(options.stderr) : "";
+    const sanitizedStderr = options.stderr
+      ? sanitizeStderrDetails(options.stderr)
+      : undefined;
+    const tail = sanitizedStderr?.inline ?? "";
     const stderrSuffix = tail ? ` Stderr tail: ${tail}` : "";
     super(
       `Grok ACP process exited unexpectedly with ${status}.${stderrSuffix}`,
       {
         ...options,
+        [SANITIZED_STDERR]: sanitizedStderr,
         code: "PROCESS_EXIT",
         exitCode,
         signal,
-      },
+      } as InternalAcpErrorOptions,
     );
     this.name = "AcpProcessExitError";
   }
@@ -227,4 +280,57 @@ export function isAcpAuthenticationError(
 
 export function isAcpTimeoutError(error: unknown): error is AcpTimeoutError {
   return error instanceof AcpTimeoutError;
+}
+
+export interface AcpErrorContext {
+  cause?: unknown;
+  stderr?: string;
+}
+
+/** Creates a fresh error with additional context while preserving its ACP type. */
+export function cloneAcpErrorWithContext(
+  error: AcpError,
+  context: AcpErrorContext,
+): AcpError {
+  const options: AcpErrorOptions = {
+    cause: Object.hasOwn(context, "cause") ? context.cause : error.cause,
+    stderr: context.stderr ?? error.stderr,
+    code: error.code,
+    exitCode: error.exitCode,
+    signal: error.signal,
+    data: error.data,
+  };
+  if (error instanceof AcpJsonRpcError) {
+    return new AcpJsonRpcError(
+      error.method,
+      {
+        code: error.rpcCode,
+        message: error.rpcDiagnostics.join("\n"),
+        data: error.data,
+      },
+      options,
+    );
+  }
+  if (error instanceof AcpAuthenticationError) {
+    return new AcpAuthenticationError(error.message, {
+      ...options,
+      authenticationMethod: error.authenticationMethod,
+      availableAuthenticationMethods: error.availableAuthenticationMethods,
+    });
+  }
+  if (error instanceof AcpTimeoutError)
+    return new AcpTimeoutError(error.method, error.timeoutMs, options);
+  if (error instanceof AcpProcessExitError)
+    return new AcpProcessExitError(
+      error.exitCode ?? null,
+      error.signal ?? null,
+      options,
+    );
+  if (error instanceof AcpSpawnError)
+    return new AcpSpawnError(error.message, options);
+  if (error instanceof AcpPermissionError)
+    return new AcpPermissionError(error.message, options);
+  if (error instanceof AcpProtocolError)
+    return new AcpProtocolError(error.message, options);
+  return new AcpError(error.message, options);
 }

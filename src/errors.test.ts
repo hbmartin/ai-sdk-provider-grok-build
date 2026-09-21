@@ -85,7 +85,11 @@ describe("mapAcpError", () => {
       message: `\u001b[31mAuthentication required\u0000 Authorization: Bearer ${secret}\u001b[0m\n${"detail".repeat(200)}`,
       data: {
         authorization: `Bearer ${secret}`,
-        nested: { access_token: secret, safe: "visible" },
+        nested: {
+          access_token: secret,
+          safe: "visible",
+          oversized: "x".repeat(100_000),
+        },
       },
     });
     const mapped = mapAcpError(cause, undefined, {
@@ -100,6 +104,10 @@ describe("mapAcpError", () => {
     expect(cause.rpcMessage).not.toContain("\u0000");
     expect(JSON.stringify(cause.data)).toContain("[REDACTED]");
     expect(JSON.stringify(cause.data)).not.toContain(secret);
+    expect(
+      Buffer.byteLength(JSON.stringify(cause.data), "utf8"),
+    ).toBeLessThanOrEqual(8 * 1024);
+    expect(JSON.stringify(cause.data)).toMatch(/TRUNCATED|__truncated__/);
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
     expect(mapped.cause).toBe(cause);
     expect(mapped.message).not.toContain(secret);
@@ -117,6 +125,44 @@ describe("mapAcpError", () => {
     expect(error.stderr).toContain("[REDACTED]");
     expect(error.stderr).not.toContain(secret);
     expect(error.message).not.toContain(secret);
+  });
+
+  it("redacts diagnostic lines independently and classifies each RPC line", () => {
+    const cause = new AcpJsonRpcError("initialize", {
+      code: -32603,
+      message: "Basic\nError: unauthorized",
+    });
+    const mapped = mapAcpError(cause);
+
+    expect(cause.rpcDiagnostics).toEqual(["Basic", "Error: unauthorized"]);
+    expect(cause.rpcMessage).toBe("Basic; Error: unauthorized");
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it("normalizes controls before redaction without corrupting ordinary prose", () => {
+    const secret = "sk-tab-secret-123";
+    const error = new AcpProtocolError(
+      `Basic auth rejected\nBearer market rejected\nBearer\t${secret}`,
+    );
+
+    expect(error.message).toContain("Basic auth rejected");
+    expect(error.message).toContain("Bearer market rejected");
+    expect(error.message).toContain("Bearer [REDACTED]");
+    expect(error.message).not.toContain(secret);
+  });
+
+  it("keeps the longer diagnostic when nested authentication messages overlap", () => {
+    const detailed =
+      "ACP request failed: Authentication required with detailed credential state";
+    const mapped = mapAcpError(
+      new AcpAuthenticationError("Authentication required", {
+        cause: new Error(detailed),
+      }),
+    );
+    const diagnosticLines = mapped.message.split("\n\n")[0]?.split("\n");
+
+    expect(diagnosticLines).toContain(detailed);
+    expect(diagnosticLines).not.toContain("Authentication required");
   });
 
   it.each([
@@ -147,6 +193,40 @@ describe("mapAcpError", () => {
       expect(mapped.message).not.toContain(unexpected);
     },
   );
+
+  it("prefers the authentication method recorded on the failure", () => {
+    const mapped = mapAcpError(
+      new AcpAuthenticationError("Authentication failed", {
+        authenticationMethod: "api_key",
+      }),
+      undefined,
+      { authenticationMode: "cached_token" },
+    );
+
+    expect(mapped.message).toContain(
+      "Verify or replace the provider 'apiKey' value",
+    );
+    expect(mapped.message).not.toContain("grok login");
+  });
+
+  it("does not reference an advertised method list when Grok reported none", () => {
+    const mapped = mapAcpError(
+      new AcpAuthenticationError(
+        "Grok did not advertise authentication method 'cached_token' and advertised no authentication methods.",
+        {
+          code: "AUTH_METHOD_NOT_AVAILABLE",
+          authenticationMethod: "cached_token",
+          availableAuthenticationMethods: [],
+        },
+      ),
+    );
+
+    expect(mapped.message).toContain(
+      "advertised no ACP authentication methods",
+    );
+    expect(mapped.message).not.toContain("listed above");
+    expect(mapped.message).not.toContain("reported in the diagnostic above");
+  });
 
   it("preserves ENOENT spawn diagnostics in a non-retryable APICallError", () => {
     const mapped = mapAcpError(
@@ -396,6 +476,18 @@ describe("mapAcpError", () => {
     });
   });
 
+  it("defensively sanitizes malformed-output diagnostics before mapping", () => {
+    const secret = "sk-malformed-output-123";
+    const cause = new AcpProtocolError(
+      `Invalid JSON from Grok ACP stdout: Bearer\t${secret}`,
+    );
+    const mapped = mapAcpError(cause);
+
+    expect(cause.message).toContain("[REDACTED]");
+    expect(cause.message).not.toContain(secret);
+    expect(mapped.message).not.toContain(secret);
+  });
+
   it("passes AbortError through unchanged", () => {
     const aborted = new Error("cancelled");
     aborted.name = "AbortError";
@@ -418,6 +510,16 @@ describe("mapAcpError", () => {
 });
 
 describe("mapGrokExecError", () => {
+  it("preserves semicolon-separated Grok CLI stderr while sharing redaction", () => {
+    const failure = new GrokCliError("process failed", {
+      code: "GROK_CLI_PROCESS_EXIT",
+      stderr: "first line\nAuthorization: Bearer sk-cli-secret\n",
+    });
+
+    expect(failure.stderr).toBe("first line; Authorization: Bearer [REDACTED]");
+    expect(failure.stderr).not.toContain("sk-cli-secret");
+  });
+
   it("does not classify launch paths containing auth as credential failures", () => {
     const mapped = mapGrokExecError(
       new GrokCliError("Failed to start /opt/auth-tools/grok", {

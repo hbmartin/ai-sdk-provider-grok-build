@@ -12,6 +12,7 @@ import {
   AcpTimeoutError,
   isAcpAuthenticationRpcError,
   sanitizeDiagnosticMessage,
+  sanitizeStderrDetails,
   stderrTail,
   stripAnsiEscapeSequences,
 } from "./acp/errors.js";
@@ -39,16 +40,13 @@ export class GrokCliError extends Error {
       stderr?: string;
     },
   ) {
-    super(
-      options.code === "GROK_CLI_HEADLESS_ERROR"
-        ? sanitizeDiagnosticMessage(message)
-        : message,
-      { cause: options.cause },
-    );
+    super(sanitizeDiagnosticMessage(message), { cause: options.cause });
     this.name = "GrokCliError";
     this.code = options.code;
     this.exitCode = options.exitCode;
-    const sanitizedStderr = options.stderr ? stderrTail(options.stderr) : "";
+    const sanitizedStderr = options.stderr
+      ? sanitizeStderrDetails(options.stderr).inline
+      : "";
     this.stderr = sanitizedStderr || undefined;
   }
 }
@@ -70,29 +68,46 @@ export function createGrokBuildAuthenticationError(
 }
 
 function collectAuthenticationDiagnostics(error: Error): string[] {
+  const MAX_AUTHENTICATION_DIAGNOSTICS = 4;
+  const MAX_AUTHENTICATION_ERRORS_INSPECTED = 16;
   const diagnostics: string[] = [];
   const pending: unknown[] = [error];
   const seen = new Set<unknown>();
-  while (pending.length > 0 && diagnostics.length < 4) {
+  let inspected = 0;
+  while (
+    pending.length > 0 &&
+    inspected < MAX_AUTHENTICATION_ERRORS_INSPECTED
+  ) {
     const current = pending.shift();
     if (!(current instanceof Error) || seen.has(current)) continue;
     seen.add(current);
+    inspected++;
     if (current instanceof AggregateError) {
       pending.unshift(...current.errors);
       if (current.cause !== undefined) pending.push(current.cause);
       continue;
     }
     const diagnostic = sanitizeDiagnosticMessage(current.message);
-    if (
-      diagnostic &&
-      !diagnostics.some(
-        (existing) =>
-          existing === diagnostic ||
-          existing.includes(diagnostic) ||
-          diagnostic.includes(existing),
-      )
-    ) {
-      diagnostics.push(diagnostic);
+    if (diagnostic) {
+      const covered = diagnostics.some(
+        (existing) => existing === diagnostic || existing.includes(diagnostic),
+      );
+      if (!covered) {
+        const containedIndexes = diagnostics
+          .map((existing, index) =>
+            diagnostic.includes(existing) ? index : -1,
+          )
+          .filter((index) => index >= 0);
+        if (containedIndexes.length > 0) {
+          const insertionIndex = containedIndexes[0] ?? diagnostics.length;
+          for (const index of containedIndexes.reverse()) {
+            diagnostics.splice(index, 1);
+          }
+          diagnostics.splice(insertionIndex, 0, diagnostic);
+        } else if (diagnostics.length < MAX_AUTHENTICATION_DIAGNOSTICS) {
+          diagnostics.push(diagnostic);
+        }
+      }
     }
     if (current.cause !== undefined) pending.push(current.cause);
   }
@@ -112,10 +127,13 @@ function formatAcpAuthenticationError(
   if (tail && !details.some((detail) => detail.includes(tail))) {
     details.push(`Stderr tail: ${tail}`);
   }
-  return `${details.join("\n")}\n\n${grokAuthenticationRemediation(
-    authenticationMode,
-    error.code,
-  )}`;
+  const authenticationError =
+    error instanceof AcpAuthenticationError ? error : undefined;
+  return `${details.join("\n")}\n\n${grokAuthenticationRemediation({
+    authMethod: authenticationError?.authenticationMethod ?? authenticationMode,
+    code: error.code,
+    availableMethods: authenticationError?.availableAuthenticationMethods,
+  })}`;
 }
 
 const STRONG_AUTHENTICATION_FAILURE_DIAGNOSTICS = [
@@ -263,8 +281,8 @@ export function mapAcpError(
   return new APICallError({
     message:
       error instanceof Error
-        ? error.message
-        : `Grok ACP call failed: ${String(error)}`,
+        ? sanitizeDiagnosticMessage(error.message)
+        : sanitizeDiagnosticMessage(`Grok ACP call failed: ${String(error)}`),
     url: "grok-build://acp",
     requestBodyValues,
     cause: error,
@@ -285,7 +303,9 @@ export function mapGrokExecError(
     return error;
   }
   const cliError = error instanceof GrokCliError ? error : undefined;
-  const message = error instanceof Error ? error.message : String(error);
+  const message = sanitizeDiagnosticMessage(
+    error instanceof Error ? error.message : String(error),
+  );
   const authenticationFailure =
     cliError !== undefined &&
     ["GROK_CLI_HEADLESS_ERROR", "GROK_CLI_PROCESS_EXIT"].includes(
