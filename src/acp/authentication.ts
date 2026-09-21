@@ -1,18 +1,20 @@
 export const ACP_AUTHENTICATION_REQUIRED_CODE = -32000;
 export const JSON_RPC_INTERNAL_ERROR_CODE = -32603;
 
-export const GROK_AUTHENTICATION_REMEDIATION =
-  "Run 'grok login' to refresh the cached CLI login. To use API-key authentication, set the provider 'apiKey' option, or set 'authMethod' to 'api_key' together with XAI_API_KEY.";
-
-export function withGrokAuthenticationRemediation(message: string): string {
-  const diagnostic = message
-    .split(GROK_AUTHENTICATION_REMEDIATION)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join("\n");
-  return diagnostic
-    ? `${diagnostic}\n\n${GROK_AUTHENTICATION_REMEDIATION}`
-    : GROK_AUTHENTICATION_REMEDIATION;
+export function grokAuthenticationRemediation(
+  authMethod: string,
+  code?: string,
+): string {
+  if (code === "AUTH_METHOD_NOT_AVAILABLE") {
+    return "Set the provider 'authMethod' to one of the ACP methods listed above. Alternatively, use the provider-only API-key mode by setting the provider 'apiKey' option, or set 'authMethod' to 'api_key' together with a valid XAI_API_KEY; 'api_key' is not an ACP-advertised method.";
+  }
+  if (authMethod === "api_key") {
+    return "Verify or replace the provider 'apiKey' value. When supplying the key through the environment, set 'authMethod' to 'api_key' together with a valid XAI_API_KEY.";
+  }
+  if (authMethod === "cached_token") {
+    return "Run 'grok login' to refresh the cached CLI login. To use the provider-only API-key mode instead, set the provider 'apiKey' option, or set 'authMethod' to 'api_key' together with a valid XAI_API_KEY.";
+  }
+  return "Verify the credentials for the configured provider authentication method. If the method is unavailable, select one of the ACP methods listed by Grok. The provider-only 'api_key' mode is a separate alternative and requires the provider 'apiKey' option or XAI_API_KEY.";
 }
 
 const LEGACY_AUTHENTICATION_RPC_METHODS = new Set([

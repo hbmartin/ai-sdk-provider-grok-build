@@ -382,28 +382,106 @@ describe("AcpClient fixture replay", () => {
         });
 
         const error = await pending.catch((value: unknown) => value);
-        expect(error).toMatchObject({
-          name: "AcpAuthenticationError",
-          code: "AUTHENTICATION_FAILED",
-          cause: {
-            name: "AcpJsonRpcError",
-            code: "JSON_RPC_ERROR",
-            rpcCode: -32603,
-            rpcMessage: "token refresh failed",
-            method,
-          },
-        });
+        expect(error).toMatchObject(
+          method === "session/new"
+            ? {
+                name: "AcpAuthenticationError",
+                code: "AUTHENTICATION_FAILED",
+                cause: {
+                  name: "AcpJsonRpcError",
+                  code: "JSON_RPC_ERROR",
+                  rpcCode: -32603,
+                  rpcMessage: "token refresh failed",
+                  method,
+                },
+              }
+            : {
+                name: "AcpJsonRpcError",
+                code: "JSON_RPC_ERROR",
+                rpcCode: -32603,
+                rpcMessage: "token refresh failed",
+                method,
+              },
+        );
         expect(error).toBeInstanceOf(Error);
         if (error instanceof Error) {
           expect(error.message).toContain(method);
           expect(error.message).toContain("-32603");
           expect(error.message).toContain("token refresh failed");
-          expect(error.message).toContain("grok login");
-          expect(error.message).toContain("apiKey");
-          expect(error.message).toContain("authMethod");
-          expect(error.message).toContain("api_key");
-          expect(error.message).toContain("XAI_API_KEY");
+          expect(error.message).not.toContain("grok login");
+          expect(error.message).not.toContain("apiKey");
         }
+        expect(
+          child.requests
+            .filter((message) => "method" in message)
+            .map((message) => message.method),
+        ).toEqual(["initialize", method]);
+      } finally {
+        await client.dispose();
+      }
+    },
+  );
+
+  it.each(["session/new", "session/load"] as const)(
+    "reports an unavailable configured method before retrying %s",
+    async (method) => {
+      const child = new FixtureChild(readFixture("text-only.jsonl"), [method]);
+      const client = new AcpClient({
+        authMethod: "cached-token",
+        spawn: () => child,
+      });
+      try {
+        const pending =
+          method === "session/new"
+            ? client.newSession({ cwd: "/fixture", mcpServers: [] })
+            : client.loadSession({
+                sessionId: "existing-session",
+                cwd: "/fixture",
+                mcpServers: [],
+              });
+        void pending.catch(() => undefined);
+        await vi.waitFor(() => {
+          expect(
+            child.requests.filter(
+              (request) => "method" in request && request.method === method,
+            ),
+          ).toHaveLength(1);
+        });
+        const request = child.requests.find(
+          (message): message is JsonRpcRequest =>
+            "method" in message && "id" in message && message.method === method,
+        );
+        if (!request) throw new Error(`Expected a ${method} request.`);
+        child.stderr.write(
+          "unrelated Authorization: Bearer sk-unrelated-request\n",
+        );
+        child.send({
+          jsonrpc: "2.0",
+          id: request.id,
+          error: { code: -32000, message: "Authentication required" },
+        });
+
+        const error = await pending.catch((value: unknown) => value);
+        expect(error).toMatchObject({
+          name: "AcpAuthenticationError",
+          code: "AUTH_METHOD_NOT_AVAILABLE",
+          stderr: undefined,
+          cause: {
+            name: "AcpJsonRpcError",
+            method,
+            rpcCode: -32000,
+            stderr: undefined,
+          },
+        });
+        expect(error).toBeInstanceOf(Error);
+        if (error instanceof Error) {
+          expect(error.message).toContain("cached-token");
+          expect(error.message).toContain("cached_token");
+          expect(error.message).not.toContain("sk-unrelated-request");
+          expect(error.message).not.toContain("api_key");
+        }
+        expect(client.stderrTail).toContain("[REDACTED]");
+        expect(client.stderrTail).not.toContain("sk-unrelated-request");
         expect(
           child.requests
             .filter((message) => "method" in message)
@@ -1653,7 +1731,7 @@ describe("AcpClient failures", () => {
     await client.dispose();
   });
 
-  it("does not turn an authentication-retry timeout into a login error", async () => {
+  it("keeps an authentication-retry timeout primary with the initial failure as its cause", async () => {
     vi.useFakeTimers();
     try {
       const child = new FixtureChild(readFixture("text-only.jsonl"), [
@@ -1665,11 +1743,7 @@ describe("AcpClient failures", () => {
         spawn: () => child,
       });
       const pending = client.newSession({ cwd: "/fixture", mcpServers: [] });
-      const rejection = expect(pending).rejects.toMatchObject({
-        name: "AcpTimeoutError",
-        code: "TIMEOUT",
-        method: "authenticate",
-      });
+      const observed = pending.catch((value: unknown) => value);
       await vi.advanceTimersByTimeAsync(0);
       const sessionRequest = child.requests.find(
         (message) => "method" in message && message.method === "session/new",
@@ -1681,10 +1755,75 @@ describe("AcpClient failures", () => {
       });
       await vi.advanceTimersByTimeAsync(25);
 
-      await rejection;
+      const error = await observed;
+      expect(error).toMatchObject({
+        name: "AcpTimeoutError",
+        code: "TIMEOUT",
+        method: "authenticate",
+        cause: expect.any(AggregateError),
+      });
+      const aggregate = (error as Error).cause as AggregateError;
+      expect(aggregate.errors).toEqual([
+        expect.objectContaining({
+          name: "AcpJsonRpcError",
+          method: "session/new",
+          rpcCode: -32000,
+        }),
+      ]);
       await client.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("keeps both RPC failures when an authentication retry is rejected", async () => {
+    const child = new FixtureChild(readFixture("text-only.jsonl"), [
+      "session/new",
+      "authenticate",
+    ]);
+    const client = new AcpClient({ spawn: () => child });
+    try {
+      const pending = client.newSession({ cwd: "/fixture", mcpServers: [] });
+      await new Promise((resolve) => setImmediate(resolve));
+      const sessionRequest = child.requests.find(
+        (message) => "method" in message && message.method === "session/new",
+      ) as JsonRpcRequest;
+      child.send({
+        jsonrpc: "2.0",
+        id: sessionRequest.id,
+        error: { code: -32000, message: "Authentication required" },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const authenticateRequest = child.requests.find(
+        (message) => "method" in message && message.method === "authenticate",
+      ) as JsonRpcRequest;
+      child.send({
+        jsonrpc: "2.0",
+        id: authenticateRequest.id,
+        error: { code: -32000, message: "Cached token rejected" },
+      });
+
+      const error = await pending.catch((value: unknown) => value);
+      expect(error).toMatchObject({
+        name: "AcpAuthenticationError",
+        code: "AUTHENTICATION_FAILED",
+        cause: expect.any(AggregateError),
+      });
+      const aggregate = (error as Error).cause as AggregateError;
+      expect(aggregate.errors).toEqual([
+        expect.objectContaining({
+          name: "AcpJsonRpcError",
+          method: "session/new",
+          rpcCode: -32000,
+        }),
+        expect.objectContaining({
+          name: "AcpJsonRpcError",
+          method: "authenticate",
+          rpcCode: -32000,
+        }),
+      ]);
+    } finally {
+      await client.dispose();
     }
   });
 
@@ -1706,17 +1845,15 @@ describe("AcpClient failures", () => {
         expect(error.message).toContain("unsupported_method");
         expect(error.message).toContain("cached_token");
         expect(error.message).toContain("authMethod");
-        expect(error.message).toContain("grok login");
-        expect(error.message).toContain("apiKey");
-        expect(error.message).toContain("api_key");
-        expect(error.message).toContain("XAI_API_KEY");
+        expect(error.message).not.toContain("grok login");
+        expect(error.message).not.toContain("apiKey");
       }
     } finally {
       await client.dispose();
     }
   });
 
-  it("wraps an authentication JSON-RPC failure as a login error", async () => {
+  it("wraps an authentication JSON-RPC failure without provider remediation", async () => {
     const child = new FixtureChild(readFixture("text-only.jsonl"), [
       "authenticate",
     ]);
@@ -1822,6 +1959,7 @@ describe("AcpClient failures", () => {
       name: "AcpProcessExitError",
       code: "PROCESS_EXIT",
       exitCode: 17,
+      cause: expect.any(AggregateError),
     });
     expect(client.failure?.name).not.toBe("AcpAuthenticationError");
   });

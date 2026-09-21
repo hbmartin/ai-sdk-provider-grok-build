@@ -8,7 +8,6 @@ import {
   AcpProtocolError,
   AcpSpawnError,
 } from "./acp/errors.js";
-import { GROK_AUTHENTICATION_REMEDIATION } from "./acp/authentication.js";
 import {
   GrokCliError,
   isMissingExecutableError,
@@ -20,7 +19,7 @@ import { createGrokBuild } from "./grok-build-provider.js";
 describe("mapAcpError", () => {
   it("maps cached-login failures to the AI SDK authentication error surface", () => {
     const mapped = mapAcpError(
-      new AcpAuthenticationError("Authentication required; run grok login"),
+      new AcpAuthenticationError("Authentication required"),
     );
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
     expect(mapped.message).toContain("grok login");
@@ -32,14 +31,12 @@ describe("mapAcpError", () => {
       message: "token refresh failed",
     });
     const mapped = mapAcpError(
-      new AcpAuthenticationError(
-        `${cause.message}\n\n${GROK_AUTHENTICATION_REMEDIATION}`,
-        {
-          cause,
-          code: "AUTHENTICATION_FAILED",
-          stderr: "\u001b[31mrefresh worker failed\u0000\u001b[0m\n",
-        },
-      ),
+      new AcpAuthenticationError(cause.message, {
+        cause,
+        code: "AUTHENTICATION_FAILED",
+        stderr:
+          "\u001b[31mrefresh worker failed\u0000 Authorization: Bearer sk-stderr-secret\u001b[0m\n",
+      }),
     );
 
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
@@ -50,6 +47,8 @@ describe("mapAcpError", () => {
       "Provider error code: AUTHENTICATION_FAILED.",
     );
     expect(mapped.message).toContain("Stderr tail: refresh worker failed");
+    expect(mapped.message).toContain("[REDACTED]");
+    expect(mapped.message).not.toContain("sk-stderr-secret");
     expect(mapped.message).not.toContain("\u001b");
     expect(mapped.message).not.toContain("\u0000");
     expect(mapped.message).toContain("authMethod");
@@ -58,7 +57,96 @@ describe("mapAcpError", () => {
     expect(mapped.message).toContain("XAI_API_KEY");
     expect(mapped.message.match(/token refresh failed/g)).toHaveLength(1);
     expect(mapped.message.match(/grok login/g)).toHaveLength(1);
+    expect(mapped.cause).toBeInstanceOf(AcpAuthenticationError);
   });
+
+  it("preserves unavailable-method diagnostics and code through mapping", () => {
+    const cause = new AcpAuthenticationError(
+      "Grok did not advertise authentication method 'cached-token'. Available methods: cached_token.",
+      { code: "AUTH_METHOD_NOT_AVAILABLE" },
+    );
+    const mapped = mapAcpError(cause, undefined, {
+      authenticationMode: "cached-token",
+    });
+
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped.cause).toBe(cause);
+    expect(mapped.message).toContain("AUTH_METHOD_NOT_AVAILABLE");
+    expect(mapped.message).toContain("cached_token");
+    expect(mapped.message).toContain(
+      "'api_key' is not an ACP-advertised method",
+    );
+  });
+
+  it("bounds and redacts agent RPC diagnostics and structured data", () => {
+    const secret = "sk-agent-secret";
+    const cause = new AcpJsonRpcError("session/new", {
+      code: -32000,
+      message: `\u001b[31mAuthentication required\u0000 Authorization: Bearer ${secret}\u001b[0m\n${"detail".repeat(200)}`,
+      data: {
+        authorization: `Bearer ${secret}`,
+        nested: { access_token: secret, safe: "visible" },
+      },
+    });
+    const mapped = mapAcpError(cause, undefined, {
+      authenticationMode: "api_key",
+    });
+
+    expect(Array.from(cause.rpcMessage).length).toBeLessThanOrEqual(600);
+    expect(cause.rpcMessage).toContain("Authentication required");
+    expect(cause.rpcMessage).toContain("[REDACTED]");
+    expect(cause.rpcMessage).not.toContain(secret);
+    expect(cause.rpcMessage).not.toContain("\u001b");
+    expect(cause.rpcMessage).not.toContain("\u0000");
+    expect(JSON.stringify(cause.data)).toContain("[REDACTED]");
+    expect(JSON.stringify(cause.data)).not.toContain(secret);
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    expect(mapped.cause).toBe(cause);
+    expect(mapped.message).not.toContain(secret);
+    expect(mapped.message).not.toContain("grok login");
+  });
+
+  it("redacts and bounds stderr retained for process failures", () => {
+    const secret = "sk-process-secret";
+    const error = new AcpProcessExitError(9, null, {
+      stderr: `${"old detail\n".repeat(10)}${"x".repeat(800)}\nAuthorization: Bearer ${secret}\n`,
+    });
+
+    expect(error.stderr).toBeDefined();
+    expect(Array.from(error.stderr ?? "").length).toBeLessThanOrEqual(600);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).not.toContain(secret);
+    expect(error.message).not.toContain(secret);
+  });
+
+  it.each([
+    {
+      authenticationMode: "cached_token",
+      expected: "grok login",
+      unexpected: "Verify or replace the provider 'apiKey' value",
+    },
+    {
+      authenticationMode: "api_key",
+      expected: "Verify or replace the provider 'apiKey' value",
+      unexpected: "grok login",
+    },
+    {
+      authenticationMode: "custom_sso",
+      expected: "configured provider authentication method",
+      unexpected: "grok login",
+    },
+  ])(
+    "tailors provider remediation for $authenticationMode",
+    ({ authenticationMode, expected, unexpected }) => {
+      const mapped = mapAcpError(
+        new AcpAuthenticationError("Authentication failed"),
+        undefined,
+        { authenticationMode },
+      );
+      expect(mapped.message).toContain(expected);
+      expect(mapped.message).not.toContain(unexpected);
+    },
+  );
 
   it("preserves ENOENT spawn diagnostics in a non-retryable APICallError", () => {
     const mapped = mapAcpError(
@@ -102,6 +190,11 @@ describe("mapAcpError", () => {
         /Upstream authentication detail[\s\S]+Run 'grok login'/,
       );
       expect(mapped.message.match(/grok login/g)).toHaveLength(1);
+      expect(mapped.cause).toMatchObject({
+        name: "AcpJsonRpcError",
+        method,
+        rpcCode: -32000,
+      });
     },
   );
 

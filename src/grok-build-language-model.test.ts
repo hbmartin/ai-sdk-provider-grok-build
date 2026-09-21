@@ -714,62 +714,92 @@ describe("GrokBuildLanguageModel", () => {
     expect(error).toBeInstanceOf(LoadAPIKeyError);
   });
 
-  it("preserves an empty-method session authentication failure at the model boundary", async () => {
-    const child = new FixtureChild(readFixture("config-options-1x.jsonl"), [
-      "session/new",
-    ]);
-    const model = new GrokBuildLanguageModel({
-      id: "grok-4.5",
+  it.each([
+    {
+      label: "cached-token mode",
       settings: { cwd: "/fixture" },
-      clientFactory: (options) =>
-        new AcpClient({ ...options, spawn: () => child }),
-    });
-    const pending = model.doStream(promptOptions("ping"));
-    void pending.catch(() => undefined);
-    await vi.waitFor(() => {
-      expect(
-        child.requests.filter(
-          (request) => "method" in request && request.method === "session/new",
-        ),
-      ).toHaveLength(1);
-    });
-    const sessionRequest = child.requests.find(
-      (request): request is JsonRpcRequest =>
-        "method" in request &&
-        "id" in request &&
-        request.method === "session/new",
-    );
-    expect(sessionRequest).toBeDefined();
-    if (!sessionRequest) throw new Error("Expected a session/new request.");
-    child.send({
-      jsonrpc: "2.0",
-      id: sessionRequest.id,
-      error: { code: -32603, message: "token refresh failed" },
-    });
-
-    const error = await pending.catch((value: unknown) => value);
-    expect(error).toBeInstanceOf(LoadAPIKeyError);
-    expect(error).toBeInstanceOf(Error);
-    if (error instanceof Error) {
-      expect(error.message).toContain("session/new");
-      expect(error.message).toContain("-32603");
-      expect(error.message).toContain("token refresh failed");
-      expect(error.message).toContain(
-        "Provider error code: AUTHENTICATION_FAILED.",
+      expectedAdvice: "grok login",
+      unexpectedAdvice: "Verify or replace the provider 'apiKey' value",
+    },
+    {
+      label: "API-key mode",
+      settings: { cwd: "/fixture", apiKey: "provider-key" },
+      expectedAdvice: "Verify or replace the provider 'apiKey' value",
+      unexpectedAdvice: "grok login",
+    },
+  ] satisfies Array<{
+    label: string;
+    settings: GrokBuildSettings;
+    expectedAdvice: string;
+    unexpectedAdvice: string;
+  }>)(
+    "preserves an empty-method session authentication failure at the model boundary in $label",
+    async ({ settings, expectedAdvice, unexpectedAdvice }) => {
+      const child = new FixtureChild(readFixture("config-options-1x.jsonl"), [
+        "session/new",
+      ]);
+      const model = new GrokBuildLanguageModel({
+        id: "grok-4.5",
+        settings,
+        clientFactory: (options) =>
+          new AcpClient({ ...options, spawn: () => child }),
+      });
+      const pending = model.doStream(promptOptions("ping"));
+      void pending.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(
+          child.requests.filter(
+            (request) =>
+              "method" in request && request.method === "session/new",
+          ),
+        ).toHaveLength(1);
+      });
+      const sessionRequest = child.requests.find(
+        (request): request is JsonRpcRequest =>
+          "method" in request &&
+          "id" in request &&
+          request.method === "session/new",
       );
-      expect(error.message).toContain("grok login");
-      expect(error.message).toContain("apiKey");
-      expect(error.message).toContain("authMethod");
-      expect(error.message).toContain("api_key");
-      expect(error.message).toContain("XAI_API_KEY");
-      expect(error.message.match(/grok login/g)).toHaveLength(1);
-    }
-    expect(
-      child.requests
-        .filter((request) => "method" in request)
-        .map((request) => request.method),
-    ).toEqual(["initialize", "session/new"]);
-  });
+      expect(sessionRequest).toBeDefined();
+      if (!sessionRequest) throw new Error("Expected a session/new request.");
+      child.send({
+        jsonrpc: "2.0",
+        id: sessionRequest.id,
+        error: { code: -32603, message: "token refresh failed" },
+      });
+
+      const error = await pending.catch((value: unknown) => value);
+      expect(error).toBeInstanceOf(LoadAPIKeyError);
+      expect(error).toBeInstanceOf(Error);
+      if (error instanceof Error) {
+        expect(error.message).toContain("session/new");
+        expect(error.message).toContain("-32603");
+        expect(error.message).toContain("token refresh failed");
+        expect(error.message).toContain(
+          "Provider error code: AUTHENTICATION_FAILED.",
+        );
+        expect(error.message).toContain(expectedAdvice);
+        expect(error.message).not.toContain(unexpectedAdvice);
+        expect(error.message).toContain("authMethod");
+        expect(error.message).toContain("api_key");
+        expect(error.message).toContain("XAI_API_KEY");
+        expect(error.cause).toMatchObject({
+          name: "AcpAuthenticationError",
+          code: "AUTHENTICATION_FAILED",
+          cause: {
+            name: "AcpJsonRpcError",
+            method: "session/new",
+            rpcCode: -32603,
+          },
+        });
+      }
+      expect(
+        child.requests
+          .filter((request) => "method" in request)
+          .map((request) => request.method),
+      ).toEqual(["initialize", "session/new"]);
+    },
+  );
 
   it("maps malformed ACP JSON at the model boundary and terminates the agent", async () => {
     const { model, child } = fixtureModel("text-only.jsonl", false, [
