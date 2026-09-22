@@ -7,6 +7,7 @@ import {
   AcpProcessExitError,
   AcpProtocolError,
   AcpSpawnError,
+  cloneAcpErrorWithContext,
 } from "./acp/errors.js";
 import {
   GrokCliError,
@@ -114,6 +115,21 @@ describe("mapAcpError", () => {
     expect(mapped.message).not.toContain("grok login");
   });
 
+  it("preserves already-sanitized diagnostic metadata when cloning", () => {
+    const original = new AcpProtocolError("malformed initialize response", {
+      data: { oversized: "x".repeat(100_000) },
+    });
+    const clone = cloneAcpErrorWithContext(original, {
+      cause: original,
+      stderr: "initialization failed",
+    });
+
+    expect(original.data).toMatchObject({ __truncated__: true });
+    expect(clone.data).toBe(original.data);
+    expect(clone.data).toMatchObject({ __truncated__: true });
+    expect(clone.data).not.toHaveProperty("__truncated__#2");
+  });
+
   it("redacts and bounds stderr retained for process failures", () => {
     const secret = "sk-process-secret";
     const error = new AcpProcessExitError(9, null, {
@@ -125,6 +141,321 @@ describe("mapAcpError", () => {
     expect(error.stderr).toContain("[REDACTED]");
     expect(error.stderr).not.toContain(secret);
     expect(error.message).not.toContain(secret);
+  });
+
+  it("redacts a credential whose label was cut from a long stderr tail", () => {
+    const jwt = `eyJ${"a".repeat(1_600)}.${"b".repeat(700)}.${"c".repeat(700)}`;
+    const error = new AcpProcessExitError(9, null, {
+      stderr: `Authorization: Bearer ${jwt}\n`,
+    });
+
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).not.toContain(jwt.slice(-700));
+    expect(error.message).not.toContain(jwt.slice(-700));
+  });
+
+  it("redacts multiline quoted values whose labels precede the stderr tail", () => {
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "password: '",
+        "part ''quoted''",
+        "quoted-secret-1",
+        "quoted-secret-2",
+        "quoted-secret-3",
+        "quoted-secret-4",
+        "quoted-secret-5",
+        "quoted-secret-6",
+        "'",
+        "FATAL: useful closing detail",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain("quoted-secret");
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).toContain("FATAL: useful closing detail");
+  });
+
+  it("tracks a trailing sensitive label after an earlier assignment", () => {
+    const error = new AcpProtocolError(
+      "Cookie: absent; api_key:\nnext-line-secret",
+    );
+
+    expect(error.message).not.toContain("next-line-secret");
+    expect(error.message).toContain("[REDACTED]");
+  });
+
+  it("tracks a trailing authorization label after an earlier assignment", () => {
+    const error = new AcpProtocolError(
+      "Cookie: absent; Authorization:\nCustom short-secret",
+    );
+
+    expect(error.message).not.toContain("short-secret");
+    expect(error.message).toContain("Custom [REDACTED]");
+  });
+
+  it.each([
+    "api_key:\npassword:\nchained-secret",
+    "Authorization:\npassword:\nchained-secret",
+    "Authorization: Digest\nresponse=\ndigest-secret",
+    'Authorization: Digest\nresponse="\nmultiline-digest-secret\n"',
+    "Authorization: Digest foo=bar\nsig~v=digest-secret",
+  ])("redacts chained sensitive diagnostic lines", (message) => {
+    const error = new AcpProtocolError(message);
+
+    expect(error.message).not.toMatch(
+      /(?:chained|digest|multiline-digest)-secret/,
+    );
+    expect(error.message).toContain("[REDACTED]");
+  });
+
+  it.each([
+    "-----BEGIN PRIVATE KEY-----body-----END PRIVATE KEY----- api_key:\nafter-pem-secret\nfiller-1\nfiller-2\nfiller-3\nFATAL",
+    'password: "\nbody" api_key:\nafter-quote-secret\nfiller-1\nfiller-2\nFATAL',
+    `${"x".repeat(8 * 1024 + 1)}\n-----END PRIVATE KEY----- api_key:\nafter-end-secret\nfiller-1\nfiller-2\nFATAL`,
+  ])("carries sensitive state from a closing-line suffix", (stderr) => {
+    const error = new AcpProcessExitError(9, null, { stderr });
+
+    expect(error.stderr).not.toMatch(/after-(?:pem|quote|end)-secret/);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).toContain("FATAL");
+  });
+
+  it("redacts armored PGP private-key bodies", () => {
+    const error = new AcpProtocolError(
+      "private_key:\n-----BEGIN PGP PRIVATE KEY BLOCK-----\npgp-body-secret\n-----END PGP PRIVATE KEY BLOCK-----\nsafe diagnostic",
+    );
+
+    expect(error.message).not.toContain("pgp-body-secret");
+    expect(error.message).toContain("safe diagnostic");
+  });
+
+  it.each([
+    'Authoriza\u0000tion: Digest response="control-secret"',
+    "api_\u0000key:\ncontrol-secret",
+    "Authorization: Cus\u0000tom\ncontrol-secret",
+    "Authorization: Digest foo=bar\nsig\u0000~v=control-secret",
+    "-----BEGIN PRI\u0000VATE KEY-----\ncontrol-secret",
+  ])("fails closed when controls split a sensitive label", (message) => {
+    const error = new AcpProtocolError(message);
+
+    expect(error.message).not.toContain("control-secret");
+    expect(error.message).toContain("[REDACTED]");
+  });
+
+  it("redacts YAML-style credential blocks while retaining dedented diagnostics", () => {
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "password: |2",
+        "  yaml-secret-1",
+        "  yaml-secret-2",
+        "  yaml-secret-3",
+        "  yaml-secret-4",
+        "  yaml-secret-5",
+        "  yaml-secret-6",
+        "FATAL: useful closing detail",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain("yaml-secret");
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).toContain("FATAL: useful closing detail");
+  });
+
+  it("redacts every parameter when a long authorization tail loses its label", () => {
+    const secret = "digest-tail-secret";
+    const error = new AcpProcessExitError(9, null, {
+      stderr: `Authorization: Digest ${"a".repeat(3_000)}, response="${secret}"\n`,
+    });
+
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).not.toContain(secret);
+    expect(error.message).not.toContain(secret);
+  });
+
+  it.each([
+    `https://alice:${"url-password-secret".repeat(300)}@example.test/path`,
+    `https://${"url-username-secret".repeat(300)}:password@example.test/path`,
+  ])(
+    "redacts URL userinfo when a leading diagnostic is cut before @",
+    (input) => {
+      const error = new AcpProtocolError(input);
+
+      expect(error.message).toContain("https://[REDACTED]:[REDACTED]");
+      expect(error.message).not.toContain("url-password-secret");
+      expect(error.message).not.toContain("url-username-secret");
+      expect(Array.from(error.message).length).toBeLessThanOrEqual(600);
+    },
+  );
+
+  it("redacts multiline credential labels with a preceding stderr context line", () => {
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "old line",
+        "api_key:",
+        "  xai-multiline-secret",
+        "Authorization:",
+        "Bearer short-secret",
+        "FATAL: authentication failed",
+        "",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain("xai-multiline-secret");
+    expect(error.stderr).not.toContain("short-secret");
+    expect(error.stderr).toContain("api_key:\n[REDACTED]");
+    expect(error.stderr).toContain("Authorization:\nBearer [REDACTED]");
+    expect(error.stderr).toContain("FATAL: authentication failed");
+  });
+
+  it("redacts the continuation after a truncated diagnostic line", () => {
+    const secret = "short-secret";
+    const stderrError = new AcpProcessExitError(9, null, {
+      stderr: `${"x".repeat(3_000)} codex-diagnostic-continuation-probe api_key:\n${secret}\nFATAL: failed\n`,
+    });
+    const rpcError = new AcpJsonRpcError("initialize", {
+      code: -32603,
+      message: `${"x".repeat(3_000)} api_key:\n${secret}\nuseful detail`,
+    });
+
+    expect(stderrError.stderr).not.toContain(secret);
+    expect(stderrError.stderr).toContain("FATAL: failed");
+    expect(rpcError.rpcDiagnostics.join("\n")).not.toContain(secret);
+    expect(rpcError.rpcDiagnostics.join("\n")).toContain("useful detail");
+  });
+
+  it("redacts private-key bodies whose BEGIN line precedes stderr tail context", () => {
+    const bodyLines = Array.from(
+      { length: 8 },
+      (_, index) => `private-key-body-${String(index)}`,
+    );
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "private_key:",
+        `${"x".repeat(1_200)} -----BEGIN PRIVATE KEY-----`,
+        ...bodyLines,
+        "-----END PRIVATE KEY-----",
+        "FATAL: key rejected",
+        "",
+      ].join("\n"),
+    });
+
+    for (const bodyLine of bodyLines) {
+      expect(error.stderr).not.toContain(bodyLine);
+    }
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).toContain("FATAL: key rejected");
+  });
+
+  it("redacts an unterminated private-key body beyond stderr tail context", () => {
+    const bodyLines = Array.from(
+      { length: 8 },
+      (_, index) => `unterminated-private-key-body-${String(index)}`,
+    );
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "private_key:",
+        "-----BEGIN PRIVATE KEY-----",
+        ...bodyLines,
+        "",
+      ].join("\n"),
+    });
+
+    for (const bodyLine of bodyLines) {
+      expect(error.stderr).not.toContain(bodyLine);
+    }
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it("redacts folded authorization parameters beyond stderr tail context", () => {
+    const secret = "digest-folded-secret";
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        `${"x".repeat(1_200)} ERROR request failed Authorization:`,
+        " Digest",
+        ' username="u"',
+        ' realm="r"',
+        ' nonce="n"',
+        ' uri="/"',
+        ` response="${secret}"`,
+        ' opaque="o"',
+        "FATAL: authorization rejected",
+        "",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).toContain("FATAL: authorization rejected");
+  });
+
+  it("redacts unindented folded authorization parameters", () => {
+    const secret = "unindented-digest-secret";
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "Authorization:",
+        'Digest username="u",',
+        `, response="${secret}"`,
+        "FATAL: authorization rejected",
+        "",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("FATAL: authorization rejected");
+  });
+
+  it.each([
+    ["Bearer", "eyJhbGciOiJIUzI1NiJ9"],
+    ["Basic", "dXNlcjpwYXNz"],
+    ["Custom_Scheme~1", "short-credential"],
+  ])("redacts a credential folded after bare %s", (scheme, secret) => {
+    const error = new AcpProcessExitError(9, null, {
+      stderr: `Authorization: ${scheme}\n${secret}\nFATAL: authorization rejected\n`,
+    });
+
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(error.stderr).toContain("FATAL: authorization rejected");
+  });
+
+  it("fails closed after an uninspected long-line middle", () => {
+    const secret = "middle-window-secret";
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        `${"x".repeat(5_000)} Authorization:${" ".repeat(5_000)}`,
+        " Digest",
+        ' username="u"',
+        ' realm="r"',
+        ' nonce="n"',
+        ' uri="/"',
+        ` response="${secret}"`,
+        ' opaque="o"',
+        "FATAL: authorization rejected",
+        "",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it("fails closed when a private-key BEGIN marker is in a long-line middle", () => {
+    const bodyLines = Array.from(
+      { length: 8 },
+      (_, index) => `blind-private-key-body-${String(index)}`,
+    );
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        `${"x".repeat(5_000)} -----BEGIN PRIVATE KEY----- ${"x".repeat(5_000)}`,
+        ...bodyLines,
+        "",
+      ].join("\n"),
+    });
+
+    for (const bodyLine of bodyLines) {
+      expect(error.stderr).not.toContain(bodyLine);
+    }
+    expect(error.stderr).toContain("[REDACTED]");
   });
 
   it("redacts diagnostic lines independently and classifies each RPC line", () => {

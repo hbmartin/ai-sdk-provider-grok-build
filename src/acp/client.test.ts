@@ -1432,13 +1432,14 @@ describe("AcpClient failures", () => {
     child.stdout.end();
     child.stderr.end("complete crash output\n");
 
-    await expect(pending).rejects.toMatchObject({
+    const error = await pending.catch((value: unknown) => value);
+    expect(error).toMatchObject({
       name: "AcpProcessExitError",
       code: "PROCESS_EXIT",
       exitCode: 9,
       stderr: "complete crash output\n",
     });
-    expect(client.failure).toMatchObject({ code: "PROCESS_EXIT" });
+    expect(error).toBe(client.failure);
   });
 
   it("keeps terminal stdin diagnosis independent from terminate grace", async () => {
@@ -2325,6 +2326,15 @@ describe("AcpClient failures", () => {
       stderr: "initialize detail Authorization: Bearer [REDACTED]\n",
     });
     expect((error as Error).message).not.toContain("sk-initialize-secret");
+    expect((error as Error).cause).toMatchObject({
+      name: "AcpProtocolError",
+      code: "PROTOCOL_ERROR",
+      stderr: undefined,
+    });
+    expect((error as Error).cause).not.toBe(error);
+    expect(((error as Error).cause as Error).stack).toContain(
+      "AcpProtocolError",
+    );
     expect(client.isUsable).toBe(false);
     await client.dispose();
   });

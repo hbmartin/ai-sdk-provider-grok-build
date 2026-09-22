@@ -847,9 +847,18 @@ export class AcpClient {
       this.initialized = result;
       return result;
     } catch (error) {
-      throw error instanceof AcpError && this.stderr
-        ? cloneAcpErrorWithContext(error, { stderr: this.stderr })
-        : error;
+      if (
+        !(error instanceof AcpError) ||
+        !this.stderr ||
+        error === this.lastFailure ||
+        error.stderr
+      ) {
+        throw error;
+      }
+      throw cloneAcpErrorWithContext(error, {
+        cause: error,
+        stderr: this.stderr,
+      });
     }
   }
 
