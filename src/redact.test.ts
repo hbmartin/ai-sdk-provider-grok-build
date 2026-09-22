@@ -104,6 +104,43 @@ describe("redactSensitiveData", () => {
     expect(redacted).toContain("safe diagnostic");
   });
 
+  it.each(['"', "'"])(
+    "redacts a multiline %s-quoted value that starts after its label",
+    (quote) => {
+      const redacted = redactSensitiveText(
+        [
+          "password:",
+          `  ${quote}separate-quote-secret-part-1`,
+          `  separate-quote-secret-part-2${quote}`,
+          "safe: visible",
+        ].join("\n"),
+      );
+
+      expect(redacted).not.toContain("separate-quote-secret");
+      expect(redacted).toContain("[REDACTED]");
+      expect(redacted).toContain("safe: visible");
+    },
+  );
+
+  it.each(['"', "'"])(
+    "redacts the first line of a separately opened %s-quoted authorization value",
+    (quote) => {
+      const redacted = redactSensitiveText(
+        [
+          "Authorization:",
+          `  ${quote}authorization-first-line-secret`,
+          `  authorization-second-line-secret${quote}`,
+          "safe: visible",
+        ].join("\n"),
+      );
+
+      expect(redacted).not.toContain("authorization-first-line-secret");
+      expect(redacted).not.toContain("authorization-second-line-secret");
+      expect(redacted).toContain("[REDACTED]");
+      expect(redacted).toContain("safe: visible");
+    },
+  );
+
   it("retains ordinary scheme prose while keeping standalone heuristics unchanged", () => {
     expect(
       redactSensitiveText("Basic auth rejected; Bearer market rejected"),

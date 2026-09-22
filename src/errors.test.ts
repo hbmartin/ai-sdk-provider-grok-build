@@ -8,6 +8,8 @@ import {
   AcpProtocolError,
   AcpSpawnError,
   cloneAcpErrorWithContext,
+  sanitizeDiagnosticLines,
+  stderrTail,
 } from "./acp/errors.js";
 import {
   GrokCliError,
@@ -193,6 +195,67 @@ describe("mapAcpError", () => {
     expect(error.stderr).toContain("FATAL: useful closing detail");
   });
 
+  it.each(["start", "end"] as const)(
+    "redacts a separately opened multiline quoted value in %s diagnostics",
+    (selection) => {
+      const diagnostic = [
+        "password:",
+        '  "separate-diagnostic-secret-part-1',
+        '  separate-diagnostic-secret-part-2"',
+        "FATAL: useful closing detail",
+      ].join("\n");
+      const redacted = sanitizeDiagnosticLines(diagnostic, selection).join(
+        "\n",
+      );
+
+      expect(redacted).not.toContain("separate-diagnostic-secret");
+      expect(redacted).toContain("[REDACTED]");
+      expect(redacted).toContain("FATAL: useful closing detail");
+    },
+  );
+
+  it("tracks a separately opened quote on an oversized pending value line", () => {
+    const diagnostic = [
+      "password:",
+      `  "${"oversized-opening-secret".repeat(150)}`,
+      '  oversized-continuation-secret"',
+      "FATAL: useful closing detail",
+    ].join("\n");
+    const leading = sanitizeDiagnosticLines(diagnostic, "start").join("\n");
+    const trailing = stderrTail(diagnostic);
+
+    for (const redacted of [leading, trailing]) {
+      expect(redacted).not.toContain("oversized-opening-secret");
+      expect(redacted).not.toContain("oversized-continuation-secret");
+      expect(redacted).toContain("[REDACTED]");
+      expect(redacted).toContain("FATAL: useful closing detail");
+    }
+  });
+
+  it.each(
+    (["start", "end"] as const).flatMap((selection) =>
+      (['"', "'"] as const).map((quote) => [selection, quote] as const),
+    ),
+  )(
+    "redacts a separately opened authorization quote in %s diagnostics with %s",
+    (selection, quote) => {
+      const diagnostic = [
+        "Authorization:",
+        `  ${quote}authorization-first-line-secret`,
+        `  authorization-second-line-secret${quote}`,
+        "FATAL: useful closing detail",
+      ].join("\n");
+      const redacted = sanitizeDiagnosticLines(diagnostic, selection).join(
+        "\n",
+      );
+
+      expect(redacted).not.toContain("authorization-first-line-secret");
+      expect(redacted).not.toContain("authorization-second-line-secret");
+      expect(redacted).toContain("[REDACTED]");
+      expect(redacted).toContain("FATAL: useful closing detail");
+    },
+  );
+
   it("tracks a trailing sensitive label after an earlier assignment", () => {
     const error = new AcpProtocolError(
       "Cookie: absent; api_key:\nnext-line-secret",
@@ -289,6 +352,53 @@ describe("mapAcpError", () => {
     expect(error.stderr).not.toContain(secret);
     expect(error.message).not.toContain(secret);
   });
+
+  it.each([
+    ["Bearer", `${"a".repeat(3_000)}bearer-secret-tail`],
+    ["Basic", "MnNuYTphZTIx".repeat(250)],
+  ])(
+    "redacts an oversized bare %s credential whose scheme is cut from the tail",
+    (scheme, credential) => {
+      const redacted = stderrTail(`request ${scheme} ${credential}`);
+
+      expect(redacted).toContain("[REDACTED]");
+      expect(redacted).not.toContain(credential.slice(-24));
+    },
+  );
+
+  it.each([
+    ["control", "api_\u0001key="],
+    ["ANSI", "api_\u001b[31mkey="],
+  ])(
+    "redacts oversized %s-obfuscated assignments before diagnostic normalization",
+    (_kind, assignment) => {
+      const leadingSecret = "leading-obfuscated-secret";
+      const trailingSecret = "trailing-obfuscated-secret";
+      const leading = sanitizeDiagnosticLines(
+        `${assignment}${leadingSecret}${"x".repeat(3_000)}`,
+        "start",
+      ).join("\n");
+      const trailing = stderrTail(
+        `${assignment}${"x".repeat(3_000)}${trailingSecret}`,
+      );
+
+      expect(leading).toContain("[REDACTED]");
+      expect(leading).not.toContain(leadingSecret);
+      expect(trailing).toContain("[REDACTED]");
+      expect(trailing).not.toContain(trailingSecret);
+    },
+  );
+
+  it.each(["Bearer market rejected", "Basic auth rejected"])(
+    "preserves oversized benign scheme prose: %s",
+    (prose) => {
+      const error = new AcpProtocolError(`${prose} ${"x".repeat(3_000)}`);
+
+      expect(error.message).toContain(prose);
+      expect(error.message).not.toContain("[REDACTED]");
+      expect(Array.from(error.message)).toHaveLength(600);
+    },
+  );
 
   it.each([
     `https://alice:${"url-password-secret".repeat(300)}@example.test/path`,

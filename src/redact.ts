@@ -43,7 +43,7 @@ function looksLikeStandaloneCredential(
     return (
       credential.length >= 8 &&
       /^[A-Za-z0-9+/]+={0,2}$/.test(credential) &&
-      /[0-9+/=]/.test(credential)
+      (credential.length >= 16 || /[0-9+/=]/.test(credential))
     );
   }
   return (
@@ -51,6 +51,34 @@ function looksLikeStandaloneCredential(
     (credential.length >= 8 &&
       /[0-9]/.test(credential) &&
       /[-._~+/=]/.test(credential))
+  );
+}
+
+function containsStandaloneCredential(value: string): boolean {
+  const credentialPattern = /\b(Bearer|Basic)\s+([^\s,;]+)/gi;
+  for (
+    let match = credentialPattern.exec(value);
+    match;
+    match = credentialPattern.exec(value)
+  ) {
+    const scheme = match[1];
+    const credential = match[2];
+    if (
+      scheme !== undefined &&
+      credential !== undefined &&
+      looksLikeStandaloneCredential(scheme, credential)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canonicalizeSensitiveText(value: string): string {
+  return value.replace(ANSI_ESCAPE_SEQUENCE, "").replace(
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
+    "",
   );
 }
 
@@ -159,6 +187,19 @@ function createSensitiveTextScannerState(): SensitiveTextScannerState {
   };
 }
 
+function updateStateAfterPendingSensitiveValue(
+  line: string,
+  state: SensitiveTextScannerState,
+  hasTerminalSensitiveLabel: boolean,
+  hasTerminalAuthorizationLabel: boolean,
+): void {
+  state.sensitiveQuote = findUnclosedSensitiveQuote(line.trim());
+  state.pendingSensitiveValue =
+    state.sensitiveQuote === undefined && hasTerminalSensitiveLabel;
+  state.pendingAuthorizationValue =
+    state.sensitiveQuote === undefined && hasTerminalAuthorizationLabel;
+}
+
 function redactMultilineSensitiveLine(
   rawLine: string,
   state: SensitiveTextScannerState,
@@ -169,11 +210,7 @@ function redactMultilineSensitiveLine(
     const leading = rawLine.match(/^[ \t]*/)?.[0] ?? "";
     output = `${leading}${REDACTED}`;
   };
-  const controlStrippedLine = rawLine.replace(ANSI_ESCAPE_SEQUENCE, "").replace(
-    // eslint-disable-next-line no-control-regex
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
-    "",
-  );
+  const controlStrippedLine = canonicalizeSensitiveText(rawLine);
   const sensitiveLabel =
     /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]/i;
   const privateKeyMarker =
@@ -280,8 +317,12 @@ function redactMultilineSensitiveLine(
     if (!trimmed) return output;
     if (!options.diagnosticContext || !beginsDiagnosticRecord) {
       redactLine();
-      state.pendingSensitiveValue = hasTerminalSensitiveLabel;
-      state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+      updateStateAfterPendingSensitiveValue(
+        line,
+        state,
+        hasTerminalSensitiveLabel,
+        hasTerminalAuthorizationLabel,
+      );
       return output;
     }
     state.pendingSensitiveValue = false;
@@ -304,6 +345,7 @@ function redactMultilineSensitiveLine(
       }
       state.sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
       if (state.sensitiveQuote) {
+        redactLine();
         state.pendingAuthorizationValue = false;
         return output;
       }
@@ -482,19 +524,37 @@ function redactOversizedSensitiveLine(
   }
   const leading = rawLine.match(/^[ \t]*/)?.[0] ?? "";
   const redactedLine = `${leading}${REDACTED}`;
-  const trimmed = rawLine.trim();
+  const canonicalLine = canonicalizeSensitiveText(rawLine);
+  const line = options.diagnosticContext
+    ? canonicalLine.replace(LOGGER_TARGET, (target) =>
+        " ".repeat(target.length),
+      )
+    : canonicalLine;
+  const trimmed = line.trim();
   const beginsDiagnosticRecord =
     /^(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b[:\s-]*/i.test(trimmed);
   const beginsPrivateKey = /-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
-    rawLine,
+    line,
   );
   const endsPrivateKey = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
-    rawLine,
+    line,
   );
+  const hasTerminalSensitiveLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*$/i.test(
+      line,
+    );
+  const hasTerminalAuthorizationLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*$/i.test(
+      line,
+    );
 
   if (state.sensitiveQuote) {
-    if (findSensitiveClosingQuote(rawLine, state.sensitiveQuote) >= 0) {
+    const closingQuote = findSensitiveClosingQuote(line, state.sensitiveQuote);
+    if (closingQuote >= 0) {
       state.sensitiveQuote = undefined;
+      state.pendingSensitiveValue = Boolean(
+        line.slice(closingQuote + 1).trim(),
+      );
     }
     return redactedLine;
   }
@@ -517,7 +577,12 @@ function redactOversizedSensitiveLine(
   if (state.pendingSensitiveValue) {
     if (!trimmed) return redactedLine;
     if (!options.diagnosticContext || !beginsDiagnosticRecord) {
-      state.pendingSensitiveValue = false;
+      updateStateAfterPendingSensitiveValue(
+        line,
+        state,
+        hasTerminalSensitiveLabel,
+        hasTerminalAuthorizationLabel,
+      );
       return redactedLine;
     }
     state.pendingSensitiveValue = false;
@@ -529,8 +594,17 @@ function redactOversizedSensitiveLine(
       state.pendingAuthorizationValue = false;
       state.authorizationContinuation = false;
     } else {
+      if (hasTerminalSensitiveLabel || hasTerminalAuthorizationLabel) {
+        state.pendingSensitiveValue = hasTerminalSensitiveLabel;
+        state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+        return redactedLine;
+      }
+      state.sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
       state.pendingAuthorizationValue = false;
+      if (state.sensitiveQuote) return redactedLine;
       state.authorizationContinuation = true;
+      state.authorizationSchemeNeedsParameter =
+        /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(trimmed);
       return redactedLine;
     }
   }
@@ -554,23 +628,16 @@ function redactOversizedSensitiveLine(
 
   const sensitiveBlock =
     /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*[|>](?:(?:[+-][1-9]?)|(?:[1-9][+-]?))?\s*(?:#.*)?$/i.test(
-      rawLine,
+      line,
     );
   if (sensitiveBlock) {
     state.sensitiveBlockIndent = leading.length;
     return redactedLine;
   }
-  if (/\bhttps?:\/\/[^\s/:@]*:[^\s/@]+@/i.test(rawLine)) {
+  if (/\bhttps?:\/\/[^\s/:@]*:[^\s/@]+@/i.test(line)) {
     return `https://${REDACTED}:${REDACTED}…`;
   }
-  const hasTerminalSensitiveLabel =
-    /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*$/i.test(
-      rawLine,
-    );
-  const hasTerminalAuthorizationLabel =
-    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*$/i.test(
-      rawLine,
-    );
+  if (containsStandaloneCredential(line)) return redactedLine;
   if (hasTerminalSensitiveLabel || hasTerminalAuthorizationLabel) {
     state.pendingSensitiveValue = hasTerminalSensitiveLabel;
     state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
@@ -578,17 +645,17 @@ function redactOversizedSensitiveLine(
   }
   const authorizationAssignment =
     /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]/i.test(
-      rawLine,
+      line,
     );
   const sensitiveAssignment =
     /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]/i.test(
-      rawLine,
+      line,
     );
   if (authorizationAssignment) {
     state.authorizationContinuation = true;
     state.authorizationSchemeNeedsParameter =
       /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*$/i.test(
-        rawLine,
+        line,
       );
     return redactedLine;
   }
@@ -669,11 +736,7 @@ export function redactSensitiveText(
 }
 
 function canonicalizeSensitiveIdentifier(value: string): string {
-  return value.replace(ANSI_ESCAPE_SEQUENCE, "").replace(
-    // eslint-disable-next-line no-control-regex
-    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
-    "",
-  );
+  return canonicalizeSensitiveText(value);
 }
 
 function normalizeKey(key: string): string {
