@@ -124,10 +124,28 @@ describe("mapAcpError", () => {
       stderr: "initialization failed",
     });
 
-    expect(original.data).toMatchObject({ __truncated__: true });
+    expect(JSON.stringify(original.data)).toContain("[TRUNCATED]");
     expect(clone.data).toBe(original.data);
-    expect(clone.data).toMatchObject({ __truncated__: true });
+    expect(JSON.stringify(clone.data)).toContain("[TRUNCATED]");
     expect(clone.data).not.toHaveProperty("__truncated__#2");
+  });
+
+  it("does not progressively redact messages when ACP errors are cloned", () => {
+    const original = new AcpJsonRpcError("initialize", {
+      code: -32603,
+      message:
+        "Authorization: Bearer sk-clone-secret\nError: Authentication required",
+    });
+    const first = cloneAcpErrorWithContext(original, { cause: original });
+    const second = cloneAcpErrorWithContext(first, { cause: first });
+
+    expect(first.message).toBe(original.message);
+    expect(second.message).toBe(original.message);
+    expect((second as AcpJsonRpcError).rpcDiagnostics).toEqual(
+      original.rpcDiagnostics,
+    );
+    expect(second.message).toContain("Authentication required");
+    expect(second.message).not.toContain("sk-clone-secret");
   });
 
   it("redacts and bounds stderr retained for process failures", () => {
@@ -468,6 +486,41 @@ describe("mapAcpError", () => {
     expect(cause.rpcDiagnostics).toEqual(["Basic", "Error: unauthorized"]);
     expect(cause.rpcMessage).toBe("Basic; Error: unauthorized");
     expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it("classifies raw legacy authentication diagnostics before public projection", () => {
+    const cause = new AcpJsonRpcError("initialize", {
+      code: -32603,
+      message: [
+        "detail one",
+        "detail two",
+        "detail three",
+        "detail four",
+        "detail five",
+        "Authentication required",
+      ].join("\n"),
+    });
+    const mapped = mapAcpError(cause);
+
+    expect(cause.rpcDiagnostics).toHaveLength(5);
+    expect(cause.rpcDiagnostics).not.toContain("Authentication required");
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it("keeps useful lines after oversized diagnostics and authorization headers", () => {
+    const error = new AcpProcessExitError(9, null, {
+      stderr: [
+        "x".repeat(9_000),
+        "Authorization: Bearer sk-stack-secret",
+        "    at initialize (client.ts:1:1)",
+        "Error: authentication required",
+        "",
+      ].join("\n"),
+    });
+
+    expect(error.stderr).not.toContain("sk-stack-secret");
+    expect(error.stderr).toContain("at initialize (client.ts:1:1)");
+    expect(error.stderr).toContain("Error: authentication required");
   });
 
   it("normalizes controls before redaction without corrupting ordinary prose", () => {
@@ -850,6 +903,36 @@ describe("mapGrokExecError", () => {
     expect(failure.stderr).toBe("first line; Authorization: Bearer [REDACTED]");
     expect(failure.stderr).not.toContain("sk-cli-secret");
   });
+
+  it("classifies labeled multiline stderr before composing its inline form", () => {
+    const failure = new GrokCliError("process failed", {
+      code: "GROK_CLI_PROCESS_EXIT",
+      stderr:
+        "Authorization: Bearer sk-cli-secret\nError: authentication required",
+    });
+    const mapped = mapGrokExecError(failure);
+
+    expect(failure.stderr).toContain("Error: authentication required");
+    expect(failure.stderr).not.toContain("sk-cli-secret");
+    expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+  });
+
+  it.each([
+    "2026-07-13T03:48:09Z ERROR grok::token: Login required",
+    "token:\nError: authentication required",
+  ])(
+    "preserves and classifies authentication diagnostics after %s",
+    (stderr) => {
+      const failure = new GrokCliError("process failed", {
+        code: "GROK_CLI_PROCESS_EXIT",
+        stderr,
+      });
+      const mapped = mapGrokExecError(failure);
+
+      expect(failure.stderr).toMatch(/Login required|authentication required/);
+      expect(mapped).toBeInstanceOf(LoadAPIKeyError);
+    },
+  );
 
   it("does not classify launch paths containing auth as credential failures", () => {
     const mapped = mapGrokExecError(

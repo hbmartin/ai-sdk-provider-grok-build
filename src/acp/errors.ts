@@ -1,7 +1,7 @@
 import type { JsonRpcErrorObject, JsonValue } from "./protocol.js";
 import {
   redactSensitiveDiagnosticData,
-  redactSensitiveText,
+  visitRedactedSensitiveTextLines,
 } from "../redact.js";
 import {
   ACP_AUTHENTICATION_REQUIRED_CODE,
@@ -28,11 +28,18 @@ export function stripAnsiEscapeSequences(raw: string): string {
 
 const MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS = 600;
 const MAX_PUBLIC_DIAGNOSTIC_LINES = 5;
+const MAX_AUTHENTICATION_DIAGNOSTIC_LINES = 32;
 const MAX_DIAGNOSTIC_LINE_WORK_CODE_POINTS =
   MAX_PUBLIC_DIAGNOSTIC_CODE_POINTS * 2;
-const MAX_DIAGNOSTIC_LINE_STATE_WORK_CODE_UNITS = 8 * 1024;
 const SANITIZED_STDERR = Symbol("sanitized-stderr");
+const SANITIZED_MESSAGE = Symbol("sanitized-message");
 const SANITIZED_DIAGNOSTIC_DATA = Symbol("sanitized-diagnostic-data");
+const SANITIZED_RPC_DIAGNOSTICS = Symbol("sanitized-rpc-diagnostics");
+const LEGACY_AUTHENTICATION_FAILURE = Symbol("legacy-authentication-failure");
+
+const sanitizedDiagnosticErrors = new WeakSet<Error>();
+const sanitizedStderrByError = new WeakMap<Error, SanitizedStderrDetails>();
+const legacyAuthenticationFailures = new WeakSet<AcpJsonRpcError>();
 
 interface SanitizedStderrDetails {
   multiline: string;
@@ -40,15 +47,15 @@ interface SanitizedStderrDetails {
 }
 
 interface NormalizedDiagnosticLine {
-  redactContinuation: boolean;
-  sourceIndex: number;
-  truncatedAtEnd: boolean;
   value: string;
 }
 
 type InternalAcpErrorOptions = AcpErrorOptions & {
   [SANITIZED_DIAGNOSTIC_DATA]?: JsonValue;
+  [SANITIZED_MESSAGE]?: string;
+  [SANITIZED_RPC_DIAGNOSTICS]?: readonly string[];
   [SANITIZED_STDERR]?: SanitizedStderrDetails;
+  [LEGACY_AUTHENTICATION_FAILURE]?: boolean;
 };
 
 function normalizeDiagnosticLine(
@@ -78,398 +85,68 @@ function normalizeDiagnosticLine(
       " ",
     )
     .trim();
-  const continuationProbe = "\u0000";
-  const redactContinuation =
-    truncated &&
-    (selection === "start" ||
-      !redactSensitiveText(`${bounded}\n${continuationProbe}`).endsWith(
-        continuationProbe,
-      ));
   if (truncated && selection === "end") {
-    bounded = "…[REDACTED]";
+    bounded = `…${bounded}`;
+  } else if (truncated) {
+    bounded = `${bounded}…`;
   }
-  return {
-    redactContinuation,
-    sourceIndex: -1,
-    truncatedAtEnd: truncated && selection === "start",
-    value: bounded,
-  };
-}
-
-function credentialContinuationLines(
-  lines: readonly string[],
-  selectedIndexes: ReadonlySet<number>,
-): ReadonlyMap<number, string> {
-  const redacted = new Map<number, string>();
-  let inPrivateKey = false;
-  let sensitiveQuote: '"' | "'" | undefined;
-  let sensitiveBlockIndent: number | undefined;
-  let pendingValue = false;
-  let pendingAuthorization = false;
-  let pendingValueShouldBeMasked = false;
-  let authorizationContinuation = false;
-  let authorizationSchemeNeedsParameter = false;
-  let uncertainSensitiveBlock = false;
-  const mark = (index: number, replacement = "[REDACTED]"): void => {
-    if (selectedIndexes.has(index)) redacted.set(index, replacement);
-  };
-  const findUnclosedQuote = (value: string): '"' | "'" | undefined => {
-    let quote: '"' | "'" | undefined;
-    let escaped = false;
-    for (let offset = 0; offset < value.length; offset++) {
-      const character = value[offset];
-      if (quote) {
-        if (escaped) {
-          escaped = false;
-        } else if (character === "\\") {
-          escaped = true;
-        } else if (
-          character === "'" &&
-          quote === "'" &&
-          value[offset + 1] === "'"
-        ) {
-          offset++;
-        } else if (character === quote) {
-          quote = undefined;
-        }
-      } else if (
-        (character === '"' || character === "'") &&
-        (offset === 0 || /[\s=,:;]/.test(value[offset - 1] ?? ""))
-      ) {
-        quote = character;
-      }
-    }
-    return quote;
-  };
-  const findClosingQuote = (value: string, quote: '"' | "'"): number => {
-    let escaped = false;
-    for (let offset = 0; offset < value.length; offset++) {
-      const character = value[offset];
-      if (escaped) {
-        escaped = false;
-      } else if (character === "\\") {
-        escaped = true;
-      } else if (
-        character === "'" &&
-        quote === "'" &&
-        value[offset + 1] === "'"
-      ) {
-        offset++;
-      } else if (character === quote) {
-        return offset;
-      }
-    }
-    return -1;
-  };
-
-  for (let index = 0; index < lines.length; index++) {
-    const rawLine = lines[index] ?? "";
-    const scannerWindowCodeUnits = MAX_DIAGNOSTIC_LINE_STATE_WORK_CODE_UNITS;
-    const scannerHalfWindowCodeUnits = scannerWindowCodeUnits / 2;
-    const hasBlindMiddle = rawLine.length > scannerWindowCodeUnits;
-    const workWindow = !hasBlindMiddle
-      ? rawLine
-      : `${rawLine.slice(0, scannerHalfWindowCodeUnits)} ${rawLine.slice(-scannerHalfWindowCodeUnits)}`;
-    const spaceNormalizedCandidate = workWindow.replace(
-      // eslint-disable-next-line no-control-regex
-      /[\u0000-\u001f\u007f-\u009f]/g,
-      " ",
-    );
-    const controlStrippedCandidate = workWindow.replace(
-      // eslint-disable-next-line no-control-regex
-      /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
-      "",
-    );
-    const sensitiveLabel =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]/i;
-    const privateKeyMarker =
-      /-----(?:BEGIN|END)[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i;
-    const controlJoinedSensitiveBoundary =
-      (!sensitiveLabel.test(spaceNormalizedCandidate) &&
-        sensitiveLabel.test(controlStrippedCandidate)) ||
-      (!privateKeyMarker.test(spaceNormalizedCandidate) &&
-        privateKeyMarker.test(controlStrippedCandidate));
-    const candidate = controlStrippedCandidate;
-    const trimmed = candidate.trim();
-    const beginsIndented = /^[ \t]/.test(candidate);
-    const beginsPrivateKey =
-      /-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(candidate);
-    const endsPrivateKey = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
-      candidate,
-    );
-
-    if (controlJoinedSensitiveBoundary) mark(index);
-
-    if (uncertainSensitiveBlock) {
-      mark(index);
-      if (endsPrivateKey) {
-        uncertainSensitiveBlock = false;
-        const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(
-          candidate,
-        );
-        if (
-          endMarker &&
-          candidate.slice(endMarker.index + endMarker[0].length).trim()
-        ) {
-          pendingValue = true;
-          pendingAuthorization = false;
-          pendingValueShouldBeMasked = true;
-        }
-      }
-      continue;
-    }
-    if (hasBlindMiddle) {
-      mark(index);
-      uncertainSensitiveBlock = true;
-      continue;
-    }
-    if (sensitiveQuote) {
-      const activeQuote = sensitiveQuote;
-      const closingQuote = findClosingQuote(candidate, activeQuote);
-      mark(
-        index,
-        closingQuote >= 0 ? `[REDACTED]${activeQuote}` : "[REDACTED]",
-      );
-      if (closingQuote >= 0) {
-        sensitiveQuote = undefined;
-        if (candidate.slice(closingQuote + 1).trim()) {
-          pendingValue = true;
-          pendingAuthorization = false;
-          pendingValueShouldBeMasked = true;
-        }
-      }
-      continue;
-    }
-    if (inPrivateKey) {
-      mark(
-        index,
-        endsPrivateKey ? "[REDACTED]-----END PRIVATE KEY-----" : "[REDACTED]",
-      );
-      if (endsPrivateKey) {
-        inPrivateKey = false;
-        const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(
-          candidate,
-        );
-        if (
-          endMarker &&
-          candidate.slice(endMarker.index + endMarker[0].length).trim()
-        ) {
-          pendingValue = true;
-          pendingAuthorization = false;
-          pendingValueShouldBeMasked = true;
-        }
-      }
-      continue;
-    }
-    if (beginsPrivateKey) {
-      mark(index);
-      inPrivateKey = !endsPrivateKey;
-      pendingValue = false;
-      pendingAuthorization = false;
-      pendingValueShouldBeMasked = false;
-      if (endsPrivateKey) {
-        const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(
-          candidate,
-        );
-        if (
-          endMarker &&
-          candidate.slice(endMarker.index + endMarker[0].length).trim()
-        ) {
-          pendingValue = true;
-          pendingValueShouldBeMasked = true;
-        }
-      }
-      continue;
-    }
-    if (endsPrivateKey) {
-      for (const selectedIndex of selectedIndexes) {
-        if (selectedIndex <= index) {
-          redacted.set(selectedIndex, "[REDACTED]");
-        }
-      }
-      const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(
-        candidate,
-      );
-      if (
-        endMarker &&
-        candidate.slice(endMarker.index + endMarker[0].length).trim()
-      ) {
-        pendingValue = true;
-        pendingAuthorization = false;
-        pendingValueShouldBeMasked = true;
-      }
-      continue;
-    }
-    if (sensitiveBlockIndent !== undefined) {
-      if (!trimmed) {
-        mark(index);
-        continue;
-      }
-      const indentation = candidate.match(/^[ \t]*/)?.[0].length ?? 0;
-      if (indentation > sensitiveBlockIndent) {
-        mark(index);
-        continue;
-      }
-      sensitiveBlockIndent = undefined;
-    }
-    const sensitiveAssignment =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*(.*)$/i.exec(
-        candidate,
-      );
-    const hasTerminalSensitiveLabel =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*$/i.test(
-        candidate,
-      );
-    const hasTerminalAuthorizationLabel =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*$/i.test(
-        candidate,
-      );
-    const hasEmptyAuthorizationParameter =
-      /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=\s*$/.test(trimmed);
-    if (
-      /^[|>](?:(?:[+-][1-9]?)|(?:[1-9][+-]?))?\s*(?:#.*)?$/.test(
-        sensitiveAssignment?.[1] ?? "",
-      )
-    ) {
-      sensitiveBlockIndent = candidate.match(/^[ \t]*/)?.[0].length ?? 0;
-      pendingValue = false;
-      pendingAuthorization = false;
-      pendingValueShouldBeMasked = false;
-      authorizationContinuation = false;
-      authorizationSchemeNeedsParameter = false;
-      continue;
-    }
-    sensitiveQuote = findUnclosedQuote(sensitiveAssignment?.[1] ?? "");
-    if (sensitiveQuote) {
-      pendingValue = false;
-      pendingAuthorization = false;
-      pendingValueShouldBeMasked = false;
-      authorizationContinuation = false;
-      authorizationSchemeNeedsParameter = false;
-      continue;
-    }
-    if (pendingValue) {
-      if (!trimmed) continue;
-      if (pendingValueShouldBeMasked) mark(index);
-      sensitiveQuote = findUnclosedQuote(trimmed);
-      if (hasTerminalSensitiveLabel) {
-        pendingValue = true;
-        pendingAuthorization = hasTerminalAuthorizationLabel;
-        pendingValueShouldBeMasked = true;
-        continue;
-      }
-      authorizationContinuation = pendingAuthorization;
-      authorizationSchemeNeedsParameter =
-        pendingAuthorization && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(trimmed);
-      pendingValue = false;
-      pendingAuthorization = false;
-      pendingValueShouldBeMasked = false;
-      continue;
-    }
-    if (authorizationSchemeNeedsParameter) {
-      if (!trimmed) continue;
-      mark(index);
-      sensitiveQuote = findUnclosedQuote(trimmed);
-      if (hasTerminalSensitiveLabel || hasEmptyAuthorizationParameter) {
-        pendingValue = true;
-        pendingAuthorization = hasTerminalAuthorizationLabel;
-        pendingValueShouldBeMasked = true;
-        authorizationSchemeNeedsParameter = false;
-        continue;
-      }
-      authorizationSchemeNeedsParameter = false;
-      authorizationContinuation =
-        beginsIndented ||
-        /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed);
-      continue;
-    }
-    if (authorizationContinuation) {
-      if (!trimmed) {
-        authorizationContinuation = false;
-        continue;
-      }
-      if (
-        beginsIndented ||
-        /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed)
-      ) {
-        mark(index);
-        sensitiveQuote = findUnclosedQuote(trimmed);
-        if (hasTerminalSensitiveLabel || hasEmptyAuthorizationParameter) {
-          pendingValue = true;
-          pendingAuthorization = hasTerminalAuthorizationLabel;
-          pendingValueShouldBeMasked = true;
-        }
-        continue;
-      }
-      authorizationContinuation = false;
-    }
-
-    const isAuthorization =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]/i.test(
-        candidate,
-      );
-    const hasBareAuthorizationScheme =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*$/i.test(
-        candidate,
-      );
-    const isLabelOnly = hasTerminalSensitiveLabel;
-    if (isLabelOnly) {
-      pendingValue = true;
-      pendingAuthorization = hasTerminalAuthorizationLabel;
-      pendingValueShouldBeMasked =
-        !hasTerminalAuthorizationLabel || !selectedIndexes.has(index);
-    } else if (isAuthorization) {
-      authorizationContinuation = true;
-      authorizationSchemeNeedsParameter = hasBareAuthorizationScheme;
-    }
-  }
-  return redacted;
+  return { value: bounded };
 }
 
 export function sanitizeDiagnosticLines(
   raw: string,
   selection: "start" | "end" = "start",
 ): string[] {
-  const split = stripAnsiEscapeSequences(raw).split(/\r\n|\r|\n|\u2028|\u2029/);
-  const selected: NormalizedDiagnosticLine[] = [];
-  const targetLines =
-    MAX_PUBLIC_DIAGNOSTIC_LINES + (selection === "end" ? 1 : 0);
-  for (let offset = 0; offset < split.length; offset++) {
-    const index = selection === "start" ? offset : split.length - offset - 1;
-    const line = split[index];
-    if (line === undefined) continue;
-    const normalized = normalizeDiagnosticLine(line, selection);
-    if (!normalized.value) continue;
-    selected.push({ ...normalized, sourceIndex: index });
-    if (selected.length === targetLines) break;
-  }
-  if (selection === "end") selected.reverse();
-  const redactWholeLineMarker = "\u0000";
-  let redactContinuation = false;
-  const continuationLines = credentialContinuationLines(
-    split,
-    new Set(selected.map((line) => line.sourceIndex)),
+  const selected: string[] = [];
+  visitRedactedSensitiveTextLines(
+    raw,
+    { diagnosticContext: true },
+    (line) => {
+      const value = normalizeDiagnosticLine(
+        stripAnsiEscapeSequences(line),
+        selection,
+      ).value;
+      if (!value) return true;
+      if (selection === "start") {
+        selected.push(value);
+        return selected.length < MAX_PUBLIC_DIAGNOSTIC_LINES;
+      }
+      selected.push(value);
+      if (selected.length > MAX_PUBLIC_DIAGNOSTIC_LINES) selected.shift();
+      return true;
+    },
+    {
+      maxCodeUnits: MAX_DIAGNOSTIC_LINE_WORK_CODE_POINTS * 2,
+      selection,
+    },
   );
-  const prepared = selected.map((line) => {
-    const continuationReplacement = continuationLines.get(line.sourceIndex);
-    let value = continuationReplacement
-      ? continuationReplacement
-      : line.truncatedAtEnd
-        ? `${redactSensitiveText(line.value, { truncatedAtEnd: true })}…`
-        : line.value;
-    if (redactContinuation) value = `${redactWholeLineMarker}${value}`;
-    redactContinuation = line.redactContinuation;
-    return value;
+  return selected;
+}
+
+function visitDiagnosticLines(
+  raw: string,
+  visitor: (line: string) => boolean,
+): void {
+  const lineBreak = /\r\n|\r|\n|\u2028|\u2029/g;
+  let start = 0;
+  for (let match = lineBreak.exec(raw); match; match = lineBreak.exec(raw)) {
+    if (!visitor(raw.slice(start, match.index))) return;
+    start = match.index + match[0].length;
+  }
+  visitor(raw.slice(start));
+}
+
+function authenticationDiagnosticLines(raw: string): string[] {
+  const selected: string[] = [];
+  visitDiagnosticLines(raw, (line) => {
+    const value = normalizeDiagnosticLine(
+      stripAnsiEscapeSequences(line),
+      "start",
+    ).value;
+    if (value) selected.push(value);
+    return selected.length < MAX_AUTHENTICATION_DIAGNOSTIC_LINES;
   });
-  const redacted = redactSensitiveText(prepared.join("\n"))
-    .split("\n")
-    .map((line) =>
-      line.startsWith(redactWholeLineMarker) ? "[REDACTED]" : line.trim(),
-    )
-    .filter(Boolean);
-  return selection === "end" && redacted.length > MAX_PUBLIC_DIAGNOSTIC_LINES
-    ? redacted.slice(-MAX_PUBLIC_DIAGNOSTIC_LINES)
-    : redacted.slice(0, MAX_PUBLIC_DIAGNOSTIC_LINES);
+  return selected;
 }
 
 function limitDiagnosticStart(raw: string): string {
@@ -507,6 +184,27 @@ export function stderrTail(raw: string): string {
   return sanitizeStderrDetails(raw).inline;
 }
 
+/** @internal Reuses a message that has already crossed the diagnostic sanitizer. */
+export function markAcpErrorMessageSanitized<T extends AcpErrorOptions>(
+  message: string,
+  options: T,
+): T {
+  return {
+    ...options,
+    [SANITIZED_MESSAGE]: message,
+  } as T;
+}
+
+/** @internal Indicates whether an ACP error message is already sanitized. */
+export function isSanitizedAcpDiagnosticError(error: Error): boolean {
+  return sanitizedDiagnosticErrors.has(error);
+}
+
+/** @internal Returns the stored inline form without sanitizing stderr again. */
+export function stderrTailForAcpError(error: AcpError): string {
+  return sanitizedStderrByError.get(error)?.inline ?? "";
+}
+
 export class AcpError extends Error {
   readonly code?: string;
   readonly stderr?: string;
@@ -515,14 +213,21 @@ export class AcpError extends Error {
   readonly data?: JsonValue;
 
   constructor(message: string, options: AcpErrorOptions = {}) {
-    super(sanitizeDiagnosticMessage(message), { cause: options.cause });
+    const internalOptions = options as InternalAcpErrorOptions;
+    super(
+      internalOptions[SANITIZED_MESSAGE] ?? sanitizeDiagnosticMessage(message),
+      {
+        cause: options.cause,
+      },
+    );
+    sanitizedDiagnosticErrors.add(this);
     this.name = "AcpError";
     this.code = options.code;
-    const internalOptions = options as InternalAcpErrorOptions;
     const sanitizedStderr =
       internalOptions[SANITIZED_STDERR] ??
       (options.stderr ? sanitizeStderrDetails(options.stderr) : undefined);
     this.stderr = sanitizedStderr?.multiline || undefined;
+    if (sanitizedStderr) sanitizedStderrByError.set(this, sanitizedStderr);
     this.exitCode = options.exitCode;
     this.signal = options.signal;
     this.data = Object.hasOwn(internalOptions, SANITIZED_DIAGNOSTIC_DATA)
@@ -578,14 +283,26 @@ export class AcpJsonRpcError extends AcpProtocolError {
     error: JsonRpcErrorObject,
     options: AcpErrorOptions = {},
   ) {
-    const rpcDiagnostics = sanitizeDiagnosticLines(error.message, "start");
+    const internalOptions = options as InternalAcpErrorOptions;
+    const rpcDiagnostics =
+      internalOptions[SANITIZED_RPC_DIAGNOSTICS] ??
+      sanitizeDiagnosticLines(error.message, "start");
     const rpcMessage = limitDiagnosticStart(rpcDiagnostics.join("; "));
-    super(`ACP request '${method}' failed (${error.code}): ${rpcMessage}`, {
+    const message = `ACP request '${method}' failed (${error.code}): ${rpcMessage}`;
+    const legacyAuthenticationFailure =
+      internalOptions[LEGACY_AUTHENTICATION_FAILURE] ??
+      isLegacyGrokAuthenticationRpcFailure(
+        method,
+        authenticationDiagnosticLines(error.message),
+      );
+    super(message, {
       ...options,
+      [SANITIZED_MESSAGE]: message,
       code: "JSON_RPC_ERROR",
       data: error.data,
-    });
+    } as InternalAcpErrorOptions);
     this.name = "AcpJsonRpcError";
+    if (legacyAuthenticationFailure) legacyAuthenticationFailures.add(this);
     this.rpcCode = error.code;
     this.rpcMessage = rpcMessage;
     this.rpcDiagnostics = rpcDiagnostics;
@@ -601,10 +318,7 @@ export function isAcpAuthenticationRpcError(
     error instanceof AcpJsonRpcError &&
     (error.rpcCode === ACP_AUTHENTICATION_REQUIRED_CODE ||
       (error.rpcCode === JSON_RPC_INTERNAL_ERROR_CODE &&
-        isLegacyGrokAuthenticationRpcFailure(
-          error.method,
-          error.rpcDiagnostics,
-        )))
+        legacyAuthenticationFailures.has(error)))
   );
 }
 
@@ -636,21 +350,21 @@ export class AcpProcessExitError extends AcpError {
     const status = signal
       ? `signal ${signal}`
       : `exit code ${String(exitCode)}`;
-    const sanitizedStderr = options.stderr
-      ? sanitizeStderrDetails(options.stderr)
-      : undefined;
+    const internalOptions = options as InternalAcpErrorOptions;
+    const sanitizedStderr =
+      internalOptions[SANITIZED_STDERR] ??
+      (options.stderr ? sanitizeStderrDetails(options.stderr) : undefined);
     const tail = sanitizedStderr?.inline ?? "";
     const stderrSuffix = tail ? ` Stderr tail: ${tail}` : "";
-    super(
-      `Grok ACP process exited unexpectedly with ${status}.${stderrSuffix}`,
-      {
-        ...options,
-        [SANITIZED_STDERR]: sanitizedStderr,
-        code: "PROCESS_EXIT",
-        exitCode,
-        signal,
-      } as InternalAcpErrorOptions,
-    );
+    const message = `Grok ACP process exited unexpectedly with ${status}.${stderrSuffix}`;
+    super(message, {
+      ...options,
+      [SANITIZED_MESSAGE]: message,
+      [SANITIZED_STDERR]: sanitizedStderr,
+      code: "PROCESS_EXIT",
+      exitCode,
+      signal,
+    } as InternalAcpErrorOptions);
     this.name = "AcpProcessExitError";
   }
 }
@@ -690,8 +404,16 @@ export function cloneAcpErrorWithContext(
     signal: error.signal,
     data: error.data,
     [SANITIZED_DIAGNOSTIC_DATA]: error.data,
+    [SANITIZED_MESSAGE]: error.message,
   };
+  const existingStderr = sanitizedStderrByError.get(error);
+  if (context.stderr === undefined && existingStderr) {
+    options[SANITIZED_STDERR] = existingStderr;
+  }
   if (error instanceof AcpJsonRpcError) {
+    options[LEGACY_AUTHENTICATION_FAILURE] =
+      legacyAuthenticationFailures.has(error);
+    options[SANITIZED_RPC_DIAGNOSTICS] = error.rpcDiagnostics;
     return new AcpJsonRpcError(
       error.method,
       {

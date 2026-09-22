@@ -16,6 +16,7 @@ import {
   AcpTimeoutError,
   cloneAcpErrorWithContext,
   isAcpAuthenticationRpcError,
+  markAcpErrorMessageSanitized,
   stderrTail,
 } from "./errors.js";
 import type {
@@ -587,8 +588,7 @@ export class AcpClient {
 
     this.initializePromise = this.initializeInternal()
       .catch((error: unknown) => {
-        this.fail(error);
-        throw error;
+        throw this.fail(error);
       })
       .finally(() => {
         this.initializePromise = undefined;
@@ -617,16 +617,17 @@ export class AcpClient {
       );
     } catch (error) {
       if (isAcpAuthenticationRpcError(error)) {
+        const message = `Grok authentication with method '${methodId}' failed.\n${error.message}`;
         throw new AcpAuthenticationError(
-          `Grok authentication with method '${methodId}' failed.\n${error.message}`,
-          {
+          message,
+          markAcpErrorMessageSanitized(message, {
             cause: error,
             code: "AUTHENTICATION_FAILED",
             authenticationMethod: methodId,
             availableAuthenticationMethods: initialized.authMethods.map(
               (method) => method.id,
             ),
-          },
+          }),
         );
       }
       throw error;
@@ -910,16 +911,17 @@ export class AcpClient {
 
   private withNewSessionAuthenticationContext(error: unknown): unknown {
     if (!isAcpAuthenticationRpcError(error)) return error;
+    const message = `Grok requires authentication.\n${error.message}`;
     return new AcpAuthenticationError(
-      `Grok requires authentication.\n${error.message}`,
-      {
+      message,
+      markAcpErrorMessageSanitized(message, {
         cause: error,
         authenticationMethod:
           typeof this.authMethod === "string" ? this.authMethod : undefined,
         availableAuthenticationMethods: this.initialized?.authMethods.map(
           (method) => method.id,
         ),
-      },
+      }),
     );
   }
 
@@ -1837,10 +1839,19 @@ export class AcpClient {
     }
   }
 
-  private fail(error: unknown): void {
-    if (this.state === "disposed" || this.state === "exited") return;
-    const resolved =
+  private fail(error: unknown): Error {
+    const candidate =
       error instanceof Error ? error : new AcpError(errorMessage(error));
+    if (this.state === "disposed" || this.state === "exited") {
+      return this.lastFailure ?? candidate;
+    }
+    const resolved =
+      candidate instanceof AcpError && this.stderr && !candidate.stderr
+        ? cloneAcpErrorWithContext(candidate, {
+            cause: candidate,
+            stderr: this.stderr,
+          })
+        : candidate;
     this.clearProvisionalStdinFailureTimer();
     this.lastFailure = resolved;
     this.state = "exited";
@@ -1850,6 +1861,7 @@ export class AcpClient {
     if (!(resolved instanceof AcpSpawnError)) {
       void this.terminateAfterFailure();
     }
+    return resolved;
   }
 
   private rejectAll(error: Error): void {

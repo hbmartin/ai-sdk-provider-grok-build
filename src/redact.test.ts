@@ -110,6 +110,12 @@ describe("redactSensitiveData", () => {
     ).toBe("Basic auth rejected; Bearer market rejected");
   });
 
+  it("preserves aggressive redaction for arbitrary code-like payload strings", () => {
+    expect(redactSensitiveData("const token = getToken();")).toBe(
+      "const token = [REDACTED]",
+    );
+  });
+
   it("redacts and hard-bounds public diagnostic data", () => {
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
@@ -158,6 +164,25 @@ describe("redactSensitiveData", () => {
     expect(Buffer.byteLength(JSON.stringify(exact), "utf8")).toBe(8 * 1024);
   });
 
+  it.each([
+    { bytes: 8_183, finalLength: 178 },
+    { bytes: 8_192, finalLength: 187 },
+  ])(
+    "preserves a $bytes-byte array without reserving a marker",
+    ({ bytes, finalLength }) => {
+      const source = [
+        ...Array.from({ length: 63 }, () => "x".repeat(124)),
+        "y".repeat(finalLength),
+      ];
+      expect(Buffer.byteLength(JSON.stringify(source), "utf8")).toBe(bytes);
+
+      const result = redactSensitiveDiagnosticData(source);
+
+      expect(result).toEqual(source);
+      expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBe(bytes);
+    },
+  );
+
   it("uses only markers that fit tiny nested budgets", () => {
     const source: Record<string, unknown> = {};
     for (let index = 0; index < 7; index++) {
@@ -170,7 +195,7 @@ describe("redactSensitiveData", () => {
       unknown
     >;
 
-    expect(withMarker[markerOnlyKey]).toBe("[TRUNCATED]");
+    expect(withMarker[markerOnlyKey]).toMatch(/\[TRUNCATED\]$/);
     expect(Buffer.byteLength(JSON.stringify(withMarker), "utf8")).toBe(
       8 * 1024,
     );
@@ -183,11 +208,32 @@ describe("redactSensitiveData", () => {
       unknown
     >;
 
-    expect(Object.hasOwn(withoutRoom, omittedKey)).toBe(false);
-    expect(withoutRoom.__truncated__).toBe(true);
+    expect(Object.hasOwn(withoutRoom, omittedKey)).toBe(true);
+    expect(withoutRoom[omittedKey]).toMatch(/\[TRUNCATED\]$/);
+    expect(withoutRoom.__truncated__).toBeUndefined();
     expect(
       Buffer.byteLength(JSON.stringify(withoutRoom), "utf8"),
     ).toBeLessThanOrEqual(8 * 1024);
+  });
+
+  it("propagates nested truncation when the child marker cannot fit", () => {
+    const source: Record<string, unknown> = {};
+    for (let index = 0; index < 8; index++) {
+      source[`k${String(index)}`] = "x".repeat(1_000);
+    }
+    source.pad = "p".repeat(107);
+    source.z = [1, 2, 3];
+
+    const result = redactSensitiveDiagnosticData(source) as Record<
+      string,
+      unknown
+    >;
+    const serialized = JSON.stringify(result);
+
+    expect(result.z).toBeUndefined();
+    expect(result.__truncated__).toBe(true);
+    expect(serialized).toContain("__truncated__");
+    expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(8 * 1024);
   });
 
   it("preserves colliding sanitized keys, __proto__, and reserved metadata", () => {

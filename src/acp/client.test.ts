@@ -1381,6 +1381,7 @@ describe("AcpClient failures", () => {
     const client = new AcpClient({ authMethod: false, spawn: () => child });
     const pending = client.initialize();
     await new Promise((resolve) => setImmediate(resolve));
+    child.stderr.write("initialization parser detail\n");
     child.sendRaw(
       '{"jsonrpc":"2.0",not-json,"authorization":"Bearer\tsk-malformed-secret"}\n',
     );
@@ -1389,7 +1390,9 @@ describe("AcpClient failures", () => {
     expect(error).toMatchObject({
       name: "AcpProtocolError",
       code: "PROTOCOL_ERROR",
+      stderr: "initialization parser detail\n",
     });
+    expect(error).toBe(client.failure);
     expect((error as Error).message).not.toContain("sk-malformed-secret");
     expect(client.failure?.message).toContain(
       "Invalid JSON from Grok ACP stdout",
@@ -1947,10 +1950,15 @@ describe("AcpClient failures", () => {
     child.send({
       jsonrpc: "2.0",
       id: request.id,
-      error: { code: -32000, message: "Authentication required" },
+      error: {
+        code: -32000,
+        message:
+          "Authorization: Bearer sk-authenticate-secret\nError: Authentication required",
+      },
     });
 
-    await expect(pending).rejects.toMatchObject({
+    const error = await pending.catch((value: unknown) => value);
+    expect(error).toMatchObject({
       name: "AcpAuthenticationError",
       code: "AUTHENTICATION_FAILED",
       cause: {
@@ -1959,6 +1967,11 @@ describe("AcpClient failures", () => {
         method: "authenticate",
       },
     });
+    expect(error).toBeInstanceOf(Error);
+    if (error instanceof Error) {
+      expect(error.message).toContain("Authentication required");
+      expect(error.message).not.toContain("sk-authenticate-secret");
+    }
     await client.dispose();
   });
 

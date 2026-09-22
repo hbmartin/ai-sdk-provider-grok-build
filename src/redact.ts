@@ -19,10 +19,18 @@ const SENSITIVE_KEY =
 const VALUE_COLLECTION_KEY = /^(?:env|environment|headers)$/i;
 const SENSITIVE_NAME =
   /(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|credential|private[_-]?key|cookie)/i;
-const AUTHORIZATION_ASSIGNMENT =
-  /(?<![A-Za-z0-9_])(["']?)(authorization|proxy[_-]?authorization)\1(\s*[:=]\s*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n]+)/gi;
-const SENSITIVE_ASSIGNMENT =
-  /(?<![A-Za-z0-9_])(["']?)(xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)\1(\s*[:=]\s*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----[\s\S]*?(?:-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----|$)|[^\r\n]+)/gi;
+const INLINE_SENSITIVE_TEXT =
+  /\b(https?:\/\/)([^\s/:@]*):([^\s/@]+)@|(?<![A-Za-z0-9_])(["']?)(authorization|proxy[_-]?authorization)\4(\s*[:=]\s*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n]+)|(?<![A-Za-z0-9_])(["']?)(xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)\8(\s*[:=]\s*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----[\s\S]*?(?:-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----|$)|[^\r\n]+)|\b(Bearer|Basic)\s+([^\s,;]+)/gi;
+const INLINE_DIAGNOSTIC_SENSITIVE_TEXT =
+  /\b(https?:\/\/)([^\s/:@]*):([^\s/@]+)@|(?<![:A-Za-z0-9_])(["']?)(authorization|proxy[_-]?authorization)\4([ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n]+)|(?<![:A-Za-z0-9_])(["']?)(xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)\8([ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----[\s\S]*?(?:-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----|$)|[^\r\n]+)|\b(Bearer|Basic)\s+([^\s,;]+)/gi;
+const SENSITIVE_TEXT_HINT =
+  /authorization|api|token|password|passwd|secret|credential|private|cookie|bearer|basic|https?:\/\//i;
+const SENSITIVE_TEXT_OBFUSCATION_HINT =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const MULTILINE_SENSITIVE_TEXT_HINT =
+  /-----[\s\S]*PRIVATE KEY|(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]|(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*(?:[|>](?:(?:[+-][1-9]?)|(?:[1-9][+-]?))?\s*(?:#.*)?)?(?=\r\n|\r|\n|\u2028|\u2029|$)/im;
+const LOGGER_TARGET = /(?:^|[\s\]])[A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)+:\s*/g;
 
 function looksLikeStandaloneCredential(
   scheme: string,
@@ -67,6 +75,7 @@ function redactAuthorizationValue(value: string): string {
 }
 
 interface RedactSensitiveTextOptions {
+  diagnosticContext?: boolean;
   truncatedAtEnd?: boolean;
 }
 
@@ -125,211 +134,500 @@ function findSensitiveClosingQuote(
   return -1;
 }
 
-function redactMultilineSensitiveText(value: string): string {
-  const parts = value.split(/(\r\n|\r|\n|\u2028|\u2029)/);
-  let inPrivateKey = false;
-  let sensitiveQuote: SensitiveQuote | undefined;
-  let sensitiveBlockIndent: number | undefined;
-  let pendingSensitiveValue = false;
-  let pendingAuthorizationValue = false;
-  let authorizationContinuation = false;
-  let authorizationSchemeNeedsParameter = false;
-  const redactLine = (index: number): void => {
-    const line = parts[index] ?? "";
-    const leading = line.match(/^[ \t]*/)?.[0] ?? "";
-    parts[index] = `${leading}${REDACTED}`;
-  };
+interface SensitiveTextScannerState {
+  authorizationContinuation: boolean;
+  authorizationSchemeNeedsParameter: boolean;
+  inPrivateKey: boolean;
+  pendingAuthorizationValue: boolean;
+  pendingSensitiveValue: boolean;
+  sensitiveBlockIndent?: number;
+  sensitiveQuote?: SensitiveQuote;
+}
 
-  for (let index = 0; index < parts.length; index += 2) {
-    const rawLine = parts[index] ?? "";
-    const controlStrippedLine = rawLine
-      .replace(ANSI_ESCAPE_SEQUENCE, "")
-      .replace(
-        // eslint-disable-next-line no-control-regex
-        /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
-        "",
+export interface RedactedSensitiveLineWindow {
+  maxCodeUnits: number;
+  selection: "start" | "end";
+}
+
+function createSensitiveTextScannerState(): SensitiveTextScannerState {
+  return {
+    authorizationContinuation: false,
+    authorizationSchemeNeedsParameter: false,
+    inPrivateKey: false,
+    pendingAuthorizationValue: false,
+    pendingSensitiveValue: false,
+  };
+}
+
+function redactMultilineSensitiveLine(
+  rawLine: string,
+  state: SensitiveTextScannerState,
+  options: RedactSensitiveTextOptions,
+): string {
+  let output = rawLine;
+  const redactLine = (): void => {
+    const leading = rawLine.match(/^[ \t]*/)?.[0] ?? "";
+    output = `${leading}${REDACTED}`;
+  };
+  const controlStrippedLine = rawLine.replace(ANSI_ESCAPE_SEQUENCE, "").replace(
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
+    "",
+  );
+  const sensitiveLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]/i;
+  const privateKeyMarker =
+    /-----(?:BEGIN|END)[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i;
+  const controlJoinedSensitiveBoundary =
+    (!sensitiveLabel.test(rawLine) &&
+      sensitiveLabel.test(controlStrippedLine)) ||
+    (!privateKeyMarker.test(rawLine) &&
+      privateKeyMarker.test(controlStrippedLine));
+  const line = options.diagnosticContext
+    ? controlStrippedLine.replace(LOGGER_TARGET, (target) =>
+        " ".repeat(target.length),
+      )
+    : controlStrippedLine;
+  if (controlJoinedSensitiveBoundary) redactLine();
+  const trimmed = line.trim();
+  const beginsDiagnosticRecord =
+    /^(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b[:\s-]*/i.test(trimmed);
+  const beginsPrivateKey = /-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
+    line,
+  );
+  const endsPrivateKey = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
+    line,
+  );
+  if (state.sensitiveQuote) {
+    const activeQuote = state.sensitiveQuote;
+    const closingQuote = findSensitiveClosingQuote(line, activeQuote);
+    if (closingQuote >= 0) {
+      const leading = line.match(/^[ \t]*/)?.[0] ?? "";
+      output = `${leading}${REDACTED}${activeQuote}`;
+    } else {
+      redactLine();
+    }
+    if (closingQuote >= 0) {
+      state.sensitiveQuote = undefined;
+      state.pendingSensitiveValue = Boolean(
+        line.slice(closingQuote + 1).trim(),
       );
-    const sensitiveLabel =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]/i;
-    const privateKeyMarker =
-      /-----(?:BEGIN|END)[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i;
-    const controlJoinedSensitiveBoundary =
-      (!sensitiveLabel.test(rawLine) &&
-        sensitiveLabel.test(controlStrippedLine)) ||
-      (!privateKeyMarker.test(rawLine) &&
-        privateKeyMarker.test(controlStrippedLine));
-    const line = controlStrippedLine;
-    if (controlJoinedSensitiveBoundary) redactLine(index);
-    const trimmed = line.trim();
-    const beginsIndented = /^[ \t]/.test(line);
-    const beginsPrivateKey =
-      /-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(line);
-    const endsPrivateKey = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
+    }
+    return output;
+  }
+  if (state.inPrivateKey) {
+    redactLine();
+    if (endsPrivateKey) {
+      state.inPrivateKey = false;
+      const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(line);
+      state.pendingSensitiveValue = Boolean(
+        endMarker && line.slice(endMarker.index + endMarker[0].length).trim(),
+      );
+    }
+    return output;
+  }
+  if (beginsPrivateKey) {
+    redactLine();
+    state.inPrivateKey = !endsPrivateKey;
+    state.pendingSensitiveValue = false;
+    if (endsPrivateKey) {
+      const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(line);
+      state.pendingSensitiveValue = Boolean(
+        endMarker && line.slice(endMarker.index + endMarker[0].length).trim(),
+      );
+    }
+    return output;
+  }
+  if (state.sensitiveBlockIndent !== undefined) {
+    if (!trimmed) {
+      redactLine();
+      return output;
+    }
+    const indentation = line.match(/^[ \t]*/)?.[0].length ?? 0;
+    if (indentation > state.sensitiveBlockIndent) {
+      redactLine();
+      return output;
+    }
+    state.sensitiveBlockIndent = undefined;
+  }
+  const sensitiveAssignment =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*(.*)$/i.exec(
       line,
     );
-    if (sensitiveQuote) {
-      const activeQuote = sensitiveQuote;
-      const closingQuote = findSensitiveClosingQuote(line, activeQuote);
-      if (closingQuote >= 0) {
-        const leading = line.match(/^[ \t]*/)?.[0] ?? "";
-        parts[index] = `${leading}${REDACTED}${activeQuote}`;
-      } else {
-        redactLine(index);
-      }
-      if (closingQuote >= 0) {
-        sensitiveQuote = undefined;
-        pendingSensitiveValue = Boolean(line.slice(closingQuote + 1).trim());
-      }
-      continue;
+  const hasTerminalSensitiveLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*$/i.test(
+      line,
+    );
+  const hasTerminalAuthorizationLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*$/i.test(
+      line,
+    );
+  const hasEmptyAuthorizationParameter =
+    /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=\s*$/.test(trimmed);
+  const sensitiveBlock =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*[|>](?:(?:[+-][1-9]?)|(?:[1-9][+-]?))?\s*(?:#.*)?$/i.test(
+      line,
+    );
+  if (sensitiveBlock) {
+    state.sensitiveBlockIndent = line.match(/^[ \t]*/)?.[0].length ?? 0;
+    return output;
+  }
+  state.sensitiveQuote = findUnclosedSensitiveQuote(
+    sensitiveAssignment?.[1] ?? "",
+  );
+  if (state.sensitiveQuote) return output;
+  if (state.pendingSensitiveValue) {
+    if (!trimmed) return output;
+    if (!options.diagnosticContext || !beginsDiagnosticRecord) {
+      redactLine();
+      state.pendingSensitiveValue = hasTerminalSensitiveLabel;
+      state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+      return output;
     }
-    if (inPrivateKey) {
-      redactLine(index);
-      if (endsPrivateKey) {
-        inPrivateKey = false;
-        const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(
-          line,
-        );
-        pendingSensitiveValue = Boolean(
-          endMarker && line.slice(endMarker.index + endMarker[0].length).trim(),
-        );
-      }
-      continue;
-    }
-    if (beginsPrivateKey) {
-      redactLine(index);
-      inPrivateKey = !endsPrivateKey;
-      pendingSensitiveValue = false;
-      if (endsPrivateKey) {
-        const endMarker = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.exec(
-          line,
-        );
-        pendingSensitiveValue = Boolean(
-          endMarker && line.slice(endMarker.index + endMarker[0].length).trim(),
-        );
-      }
-      continue;
-    }
-    if (sensitiveBlockIndent !== undefined) {
-      if (!trimmed) {
-        redactLine(index);
-        continue;
-      }
-      const indentation = line.match(/^[ \t]*/)?.[0].length ?? 0;
-      if (indentation > sensitiveBlockIndent) {
-        redactLine(index);
-        continue;
-      }
-      sensitiveBlockIndent = undefined;
-    }
-    const sensitiveAssignment =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*(.*)$/i.exec(
-        line,
-      );
-    const hasTerminalSensitiveLabel =
-      /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*$/i.test(
-        line,
-      );
-    const hasTerminalAuthorizationLabel =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*$/i.test(
-        line,
-      );
-    const hasEmptyAuthorizationParameter =
-      /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=\s*$/.test(trimmed);
-    const sensitiveBlock =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*[|>](?:(?:[+-][1-9]?)|(?:[1-9][+-]?))?\s*(?:#.*)?$/i.test(
-        line,
-      );
-    if (sensitiveBlock) {
-      sensitiveBlockIndent = line.match(/^[ \t]*/)?.[0].length ?? 0;
-      continue;
-    }
-    sensitiveQuote = findUnclosedSensitiveQuote(sensitiveAssignment?.[1] ?? "");
-    if (sensitiveQuote) continue;
-    if (pendingSensitiveValue) {
-      if (!trimmed) continue;
-      redactLine(index);
-      pendingSensitiveValue = hasTerminalSensitiveLabel;
-      pendingAuthorizationValue = hasTerminalAuthorizationLabel;
-      continue;
-    }
-    if (hasTerminalSensitiveLabel) {
-      pendingSensitiveValue = true;
-      continue;
-    }
-    if (pendingAuthorizationValue) {
-      if (!trimmed) continue;
+    state.pendingSensitiveValue = false;
+    state.pendingAuthorizationValue = false;
+  }
+  if (hasTerminalSensitiveLabel) {
+    state.pendingSensitiveValue = true;
+    return output;
+  }
+  if (state.pendingAuthorizationValue) {
+    if (!trimmed) return output;
+    if (options.diagnosticContext && beginsDiagnosticRecord) {
+      state.pendingAuthorizationValue = false;
+      state.authorizationContinuation = false;
+    } else {
       if (hasTerminalSensitiveLabel || hasTerminalAuthorizationLabel) {
-        pendingSensitiveValue = hasTerminalSensitiveLabel;
-        pendingAuthorizationValue = hasTerminalAuthorizationLabel;
-        continue;
+        state.pendingSensitiveValue = hasTerminalSensitiveLabel;
+        state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+        return output;
       }
-      sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
-      if (sensitiveQuote) {
-        pendingAuthorizationValue = false;
-        continue;
+      state.sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
+      if (state.sensitiveQuote) {
+        state.pendingAuthorizationValue = false;
+        return output;
       }
-      authorizationContinuation = true;
-      authorizationSchemeNeedsParameter = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(
-        trimmed,
-      );
-      if (!authorizationSchemeNeedsParameter) {
-        parts[index] = redactAuthorizationValue(line);
+      state.authorizationContinuation = true;
+      state.authorizationSchemeNeedsParameter =
+        /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(trimmed);
+      if (!state.authorizationSchemeNeedsParameter) {
+        output = redactAuthorizationValue(line);
       }
-      pendingAuthorizationValue = false;
-      continue;
-    }
-    if (authorizationSchemeNeedsParameter) {
-      if (!trimmed) continue;
-      redactLine(index);
-      sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
-      if (hasTerminalSensitiveLabel || hasEmptyAuthorizationParameter) {
-        pendingSensitiveValue = true;
-        pendingAuthorizationValue = hasTerminalAuthorizationLabel;
-        authorizationSchemeNeedsParameter = false;
-        continue;
-      }
-      authorizationSchemeNeedsParameter = false;
-      authorizationContinuation =
-        beginsIndented ||
-        /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed);
-      continue;
-    }
-    if (authorizationContinuation) {
-      if (!trimmed) {
-        authorizationContinuation = false;
-        continue;
-      }
-      if (
-        beginsIndented ||
-        /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed)
-      ) {
-        redactLine(index);
-        sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
-        if (hasTerminalSensitiveLabel || hasEmptyAuthorizationParameter) {
-          pendingSensitiveValue = true;
-          pendingAuthorizationValue = hasTerminalAuthorizationLabel;
-        }
-        continue;
-      }
-      authorizationContinuation = false;
-    }
-
-    const authorization =
-      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*(.*)$/i.exec(
-        line,
-      );
-    if (!authorization) continue;
-    const rawValue = (authorization[1] ?? "").trim();
-    if (!rawValue) {
-      pendingAuthorizationValue = true;
-    } else if (rawValue[0] !== '"' && rawValue[0] !== "'") {
-      authorizationContinuation = true;
-      authorizationSchemeNeedsParameter = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(
-        rawValue,
-      );
+      state.pendingAuthorizationValue = false;
+      return output;
     }
   }
-  return parts.join("");
+  if (state.authorizationSchemeNeedsParameter) {
+    if (!trimmed) return output;
+    redactLine();
+    state.sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
+    if (hasTerminalSensitiveLabel || hasEmptyAuthorizationParameter) {
+      state.pendingSensitiveValue = true;
+      state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+      state.authorizationSchemeNeedsParameter = false;
+      return output;
+    }
+    state.authorizationSchemeNeedsParameter = false;
+    state.authorizationContinuation =
+      /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed);
+    return output;
+  }
+  if (state.authorizationContinuation) {
+    if (!trimmed) {
+      state.authorizationContinuation = false;
+      return output;
+    }
+    if (/^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed)) {
+      redactLine();
+      state.sensitiveQuote = findUnclosedSensitiveQuote(trimmed);
+      if (hasTerminalSensitiveLabel || hasEmptyAuthorizationParameter) {
+        state.pendingSensitiveValue = true;
+        state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+      }
+      return output;
+    }
+    state.authorizationContinuation = false;
+  }
+
+  const authorization =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*(.*)$/i.exec(
+      line,
+    );
+  if (!authorization) return output;
+  const rawValue = (authorization[1] ?? "").trim();
+  if (!rawValue) {
+    state.pendingAuthorizationValue = true;
+  } else if (rawValue[0] !== '"' && rawValue[0] !== "'") {
+    state.authorizationContinuation = true;
+    state.authorizationSchemeNeedsParameter =
+      /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(rawValue);
+  }
+  return output;
+}
+
+function redactInlineSensitiveText(
+  value: string,
+  options: RedactSensitiveTextOptions,
+): string {
+  const inlineSensitiveText = options.diagnosticContext
+    ? INLINE_DIAGNOSTIC_SENSITIVE_TEXT
+    : INLINE_SENSITIVE_TEXT;
+  const redacted = value.replace(
+    inlineSensitiveText,
+    (
+      match,
+      protocol: string | undefined,
+      _username: string | undefined,
+      _password: string | undefined,
+      authorizationQuote: string | undefined,
+      authorizationName: string | undefined,
+      authorizationSeparator: string | undefined,
+      authorizationValue: string | undefined,
+      sensitiveQuote: string | undefined,
+      sensitiveName: string | undefined,
+      sensitiveSeparator: string | undefined,
+      sensitiveValue: string | undefined,
+      scheme: string | undefined,
+      credential: string | undefined,
+    ) => {
+      if (protocol) return `${protocol}${REDACTED}:${REDACTED}@`;
+      if (authorizationName && authorizationValue !== undefined) {
+        return `${authorizationQuote ?? ""}${authorizationName}${
+          authorizationQuote ?? ""
+        }${authorizationSeparator ?? ""}${replaceQuotedValue(
+          authorizationValue,
+          redactAuthorizationValue,
+        )}`;
+      }
+      if (sensitiveName && sensitiveValue !== undefined) {
+        return `${sensitiveQuote ?? ""}${sensitiveName}${
+          sensitiveQuote ?? ""
+        }${sensitiveSeparator ?? ""}${replaceQuotedValue(
+          sensitiveValue,
+          () => REDACTED,
+        )}`;
+      }
+      return scheme &&
+        credential &&
+        looksLikeStandaloneCredential(scheme, credential)
+        ? `${scheme} ${REDACTED}`
+        : match;
+    },
+  );
+  if (!options.truncatedAtEnd) return redacted;
+  return redacted.replace(
+    /\b(https?:\/\/)([^\s/]*)$/gi,
+    (_match, protocol: string, authority: string) =>
+      `${protocol}${REDACTED}:${REDACTED}${authority.endsWith("…") ? "…" : ""}`,
+  );
+}
+
+function boundSensitiveLine(
+  rawLine: string,
+  window: RedactedSensitiveLineWindow | undefined,
+): string {
+  if (!window || rawLine.length <= window.maxCodeUnits) return rawLine;
+  if (window.selection === "start") {
+    let prefix = rawLine.slice(0, Math.max(0, window.maxCodeUnits - 1));
+    const lastCodeUnit = prefix.charCodeAt(prefix.length - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      prefix = prefix.slice(0, -1);
+    }
+    return `${prefix}…`;
+  }
+  let suffix = rawLine.slice(-Math.max(0, window.maxCodeUnits - 1));
+  const firstCodeUnit = suffix.charCodeAt(0);
+  if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) {
+    suffix = suffix.slice(1);
+  }
+  return `…${suffix}`;
+}
+
+function redactOversizedSensitiveLine(
+  rawLine: string,
+  state: SensitiveTextScannerState,
+  options: RedactSensitiveTextOptions,
+  window: RedactedSensitiveLineWindow,
+): string {
+  const hasActiveSensitiveState =
+    state.authorizationContinuation ||
+    state.authorizationSchemeNeedsParameter ||
+    state.inPrivateKey ||
+    state.pendingAuthorizationValue ||
+    state.pendingSensitiveValue ||
+    state.sensitiveBlockIndent !== undefined ||
+    state.sensitiveQuote !== undefined;
+  if (!hasActiveSensitiveState) {
+    const scanWindowCodeUnits = 4 * 1024;
+    const carryCodeUnits = 256;
+    let hasSensitiveSyntax = false;
+    for (
+      let offset = 0;
+      offset < rawLine.length;
+      offset += scanWindowCodeUnits
+    ) {
+      const probe = rawLine.slice(
+        Math.max(0, offset - carryCodeUnits),
+        Math.min(rawLine.length, offset + scanWindowCodeUnits),
+      );
+      if (
+        SENSITIVE_TEXT_HINT.test(probe) ||
+        SENSITIVE_TEXT_OBFUSCATION_HINT.test(probe)
+      ) {
+        hasSensitiveSyntax = true;
+        break;
+      }
+    }
+    if (!hasSensitiveSyntax) return boundSensitiveLine(rawLine, window);
+  }
+  const leading = rawLine.match(/^[ \t]*/)?.[0] ?? "";
+  const redactedLine = `${leading}${REDACTED}`;
+  const trimmed = rawLine.trim();
+  const beginsDiagnosticRecord =
+    /^(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b[:\s-]*/i.test(trimmed);
+  const beginsPrivateKey = /-----BEGIN[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
+    rawLine,
+  );
+  const endsPrivateKey = /-----END[^\r\n]*PRIVATE KEY[^\r\n]*?-----/i.test(
+    rawLine,
+  );
+
+  if (state.sensitiveQuote) {
+    if (findSensitiveClosingQuote(rawLine, state.sensitiveQuote) >= 0) {
+      state.sensitiveQuote = undefined;
+    }
+    return redactedLine;
+  }
+  if (state.inPrivateKey) {
+    if (endsPrivateKey) state.inPrivateKey = false;
+    return redactedLine;
+  }
+  if (beginsPrivateKey) {
+    state.inPrivateKey = !endsPrivateKey;
+    state.pendingSensitiveValue = false;
+    return redactedLine;
+  }
+  if (state.sensitiveBlockIndent !== undefined) {
+    const indentation = leading.length;
+    if (!trimmed || indentation > state.sensitiveBlockIndent) {
+      return redactedLine;
+    }
+    state.sensitiveBlockIndent = undefined;
+  }
+  if (state.pendingSensitiveValue) {
+    if (!trimmed) return redactedLine;
+    if (!options.diagnosticContext || !beginsDiagnosticRecord) {
+      state.pendingSensitiveValue = false;
+      return redactedLine;
+    }
+    state.pendingSensitiveValue = false;
+    state.pendingAuthorizationValue = false;
+  }
+  if (state.pendingAuthorizationValue) {
+    if (!trimmed) return redactedLine;
+    if (options.diagnosticContext && beginsDiagnosticRecord) {
+      state.pendingAuthorizationValue = false;
+      state.authorizationContinuation = false;
+    } else {
+      state.pendingAuthorizationValue = false;
+      state.authorizationContinuation = true;
+      return redactedLine;
+    }
+  }
+  if (state.authorizationSchemeNeedsParameter) {
+    if (!trimmed) return redactedLine;
+    state.authorizationSchemeNeedsParameter = false;
+    state.authorizationContinuation =
+      /^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed);
+    return redactedLine;
+  }
+  if (state.authorizationContinuation) {
+    if (!trimmed) {
+      state.authorizationContinuation = false;
+      return boundSensitiveLine(rawLine, window);
+    }
+    if (/^[,;]?\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=/.test(trimmed)) {
+      return redactedLine;
+    }
+    state.authorizationContinuation = false;
+  }
+
+  const sensitiveBlock =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization|xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*[|>](?:(?:[+-][1-9]?)|(?:[1-9][+-]?))?\s*(?:#.*)?$/i.test(
+      rawLine,
+    );
+  if (sensitiveBlock) {
+    state.sensitiveBlockIndent = leading.length;
+    return redactedLine;
+  }
+  if (/\bhttps?:\/\/[^\s/:@]*:[^\s/@]+@/i.test(rawLine)) {
+    return `https://${REDACTED}:${REDACTED}…`;
+  }
+  const hasTerminalSensitiveLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]\s*$/i.test(
+      rawLine,
+    );
+  const hasTerminalAuthorizationLabel =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*$/i.test(
+      rawLine,
+    );
+  if (hasTerminalSensitiveLabel || hasTerminalAuthorizationLabel) {
+    state.pendingSensitiveValue = hasTerminalSensitiveLabel;
+    state.pendingAuthorizationValue = hasTerminalAuthorizationLabel;
+    return redactedLine;
+  }
+  const authorizationAssignment =
+    /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]/i.test(
+      rawLine,
+    );
+  const sensitiveAssignment =
+    /(?:^|[^A-Za-z0-9_])["']?(?:xai[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key|cookie|set[_-]?cookie|token)["']?\s*[:=]/i.test(
+      rawLine,
+    );
+  if (authorizationAssignment) {
+    state.authorizationContinuation = true;
+    state.authorizationSchemeNeedsParameter =
+      /(?:^|[^A-Za-z0-9_])["']?(?:authorization|proxy[_-]?authorization)["']?\s*[:=]\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*$/i.test(
+        rawLine,
+      );
+    return redactedLine;
+  }
+  if (sensitiveAssignment) return redactedLine;
+  return boundSensitiveLine(rawLine, window);
+}
+
+/** @internal Streams sanitized lines so diagnostic callers can stop early. */
+export function visitRedactedSensitiveTextLines(
+  value: string,
+  options: RedactSensitiveTextOptions,
+  visitor: (line: string) => boolean,
+  window?: RedactedSensitiveLineWindow,
+): void {
+  const state = createSensitiveTextScannerState();
+  const lineBreak = /\r\n|\r|\n|\u2028|\u2029/g;
+  let start = 0;
+  const emit = (rawLine: string, truncatedAtEnd: boolean): boolean => {
+    const oversized = window && rawLine.length > window.maxCodeUnits;
+    const line = oversized ? rawLine : boundSensitiveLine(rawLine, window);
+    const multilineRedacted = oversized
+      ? redactOversizedSensitiveLine(rawLine, state, options, window)
+      : redactMultilineSensitiveLine(line, state, options);
+    return visitor(
+      redactInlineSensitiveText(multilineRedacted, {
+        ...options,
+        truncatedAtEnd: truncatedAtEnd || oversized,
+      }),
+    );
+  };
+  for (
+    let match = lineBreak.exec(value);
+    match;
+    match = lineBreak.exec(value)
+  ) {
+    if (!emit(value.slice(start, match.index), false)) return;
+    start = match.index + match[0].length;
+  }
+  emit(value.slice(start), options.truncatedAtEnd ?? false);
 }
 
 /** @internal Redacts credential-bearing text without changing standalone prose heuristics. */
@@ -337,52 +635,37 @@ export function redactSensitiveText(
   value: string,
   options: RedactSensitiveTextOptions = {},
 ): string {
-  const redacted = redactMultilineSensitiveText(value)
-    .replace(
-      AUTHORIZATION_ASSIGNMENT,
-      (
-        _match,
-        quote: string,
-        name: string,
-        separator: string,
-        rawValue: string,
-      ) =>
-        `${quote}${name}${quote}${separator}${replaceQuotedValue(
-          rawValue,
-          redactAuthorizationValue,
-        )}`,
-    )
-    .replace(
-      SENSITIVE_ASSIGNMENT,
-      (
-        _match,
-        quote: string,
-        name: string,
-        separator: string,
-        rawValue: string,
-      ) =>
-        `${quote}${name}${quote}${separator}${replaceQuotedValue(
-          rawValue,
-          () => REDACTED,
-        )}`,
-    )
-    .replace(
-      /\b(Bearer|Basic)\s+([^\s,;]+)/gi,
-      (match, scheme: string, credential: string) =>
-        looksLikeStandaloneCredential(scheme, credential)
-          ? `${scheme} ${REDACTED}`
-          : match,
-    )
-    .replace(
-      /\b(https?:\/\/)([^\s/:@]*):([^\s/@]+)@/gi,
-      `$1${REDACTED}:${REDACTED}@`,
-    );
-  if (!options.truncatedAtEnd) return redacted;
-  return redacted.replace(
-    /\b(https?:\/\/)([^\s/]*)$/gi,
-    (_match, protocol: string, authority: string) =>
-      `${protocol}${REDACTED}:${REDACTED}${authority.endsWith("…") ? "…" : ""}`,
-  );
+  if (
+    !SENSITIVE_TEXT_HINT.test(value) &&
+    !SENSITIVE_TEXT_OBFUSCATION_HINT.test(value)
+  ) {
+    return value;
+  }
+  if (
+    !options.diagnosticContext &&
+    !SENSITIVE_TEXT_OBFUSCATION_HINT.test(value) &&
+    ((!value.includes("\n") &&
+      !value.includes("\r") &&
+      !value.includes("\u2028") &&
+      !value.includes("\u2029")) ||
+      !MULTILINE_SENSITIVE_TEXT_HINT.test(value))
+  ) {
+    return redactInlineSensitiveText(value, options);
+  }
+  const chunks: string[] = [];
+  const lineBreak = /\r\n|\r|\n|\u2028|\u2029/g;
+  let delimiterStart = 0;
+  visitRedactedSensitiveTextLines(value, options, (line) => {
+    chunks.push(line);
+    lineBreak.lastIndex = delimiterStart;
+    const delimiter = lineBreak.exec(value);
+    if (delimiter) {
+      chunks.push(delimiter[0]);
+      delimiterStart = delimiter.index + delimiter[0].length;
+    }
+    return true;
+  });
+  return chunks.join("");
 }
 
 function canonicalizeSensitiveIdentifier(value: string): string {
@@ -501,6 +784,7 @@ interface DiagnosticVisitResult {
   value?: JsonValue;
   serializedBytes: number;
   truncated: boolean;
+  truncationMarkerOmitted?: boolean;
 }
 
 interface DiagnosticKeyResult {
@@ -532,7 +816,11 @@ const OBJECT_TRUNCATION_ENTRY_BYTES =
   serializedByteLength(true);
 
 function omittedTruncation(): DiagnosticVisitResult {
-  return { serializedBytes: 0, truncated: true };
+  return {
+    serializedBytes: 0,
+    truncated: true,
+    truncationMarkerOmitted: true,
+  };
 }
 
 function truncatePrefixWithSuffix(
@@ -654,7 +942,7 @@ function appendArrayTruncationMarker(
   entryBytes: number[],
   currentBytes: number,
   maxBytes: number,
-): number {
+): { bytes: number; markerAppended: boolean } {
   let bytes = currentBytes;
   while (true) {
     const markerIncrement =
@@ -662,9 +950,11 @@ function appendArrayTruncationMarker(
     if (bytes + markerIncrement <= maxBytes) {
       result.push(TRUNCATED);
       entryBytes.push(markerIncrement);
-      return bytes + markerIncrement;
+      return { bytes: bytes + markerIncrement, markerAppended: true };
     }
-    if (result.length === 0) return bytes;
+    if (result.length === 0) {
+      return { bytes, markerAppended: false };
+    }
     result.pop();
     bytes -= entryBytes.pop() ?? 0;
   }
@@ -675,17 +965,17 @@ function appendObjectTruncationMarker(
   entries: StoredDiagnosticEntry[],
   currentBytes: number,
   maxBytes: number,
-): number {
+): { bytes: number; markerAppended: boolean } {
   let bytes = currentBytes;
   while (true) {
     const markerIncrement =
       (entries.length > 0 ? 1 : 0) + OBJECT_TRUNCATION_ENTRY_BYTES;
     if (bytes + markerIncrement <= maxBytes) {
       defineJsonProperty(result, TRUNCATED_OBJECT_KEY, true);
-      return bytes + markerIncrement;
+      return { bytes: bytes + markerIncrement, markerAppended: true };
     }
     const removed = entries.pop();
-    if (!removed) return bytes;
+    if (!removed) return { bytes, markerAppended: false };
     delete result[removed.key];
     bytes -= removed.serializedBytes;
   }
@@ -736,18 +1026,15 @@ function visitDiagnostic(
     const result: JsonValue[] = [];
     const entryBytes: number[] = [];
     let bytes = 2;
-    let truncated = value.length > DIAGNOSTIC_DATA_MAX_ENTRIES;
+    let entriesOmitted = value.length > DIAGNOSTIC_DATA_MAX_ENTRIES;
+    let truncated = entriesOmitted;
     for (
       let index = 0;
       index < Math.min(value.length, DIAGNOSTIC_DATA_MAX_ENTRIES);
       index++
     ) {
       const commaBytes = result.length > 0 ? 1 : 0;
-      const markerReserve = 1 + TRUNCATED_SERIALIZED_BYTES;
-      const childBudget = Math.max(
-        0,
-        maxBytes - bytes - commaBytes - markerReserve,
-      );
+      const childBudget = Math.max(0, maxBytes - bytes - commaBytes);
       const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
       const child =
         descriptor === undefined
@@ -770,12 +1057,14 @@ function visitDiagnostic(
                 truncated: false,
               })
             : diagnosticMarker(childBudget);
-      if (child.value === undefined) {
+      if (child.value === undefined || child.truncationMarkerOmitted) {
+        entriesOmitted = true;
         truncated = true;
         break;
       }
       const increment = commaBytes + child.serializedBytes;
-      if (bytes + increment + markerReserve > maxBytes) {
+      if (bytes + increment > maxBytes) {
+        entriesOmitted = true;
         truncated = true;
         break;
       }
@@ -784,11 +1073,17 @@ function visitDiagnostic(
       bytes += increment;
       truncated ||= child.truncated;
     }
-    if (truncated) {
-      bytes = appendArrayTruncationMarker(result, entryBytes, bytes, maxBytes);
-    }
+    const marker = entriesOmitted
+      ? appendArrayTruncationMarker(result, entryBytes, bytes, maxBytes)
+      : undefined;
+    if (marker) bytes = marker.bytes;
     seen.delete(value);
-    return { value: result, serializedBytes: bytes, truncated };
+    return {
+      value: result,
+      serializedBytes: bytes,
+      truncated,
+      truncationMarkerOmitted: marker ? !marker.markerAppended : undefined,
+    };
   }
 
   const source = value as Record<string, unknown>;
@@ -804,6 +1099,7 @@ function visitDiagnostic(
   let bytes = 2;
   let enumeratedEntryCount = 0;
   let ownEntryCount = 0;
+  let entriesOmitted = false;
   let truncated = false;
   for (const rawKey in source) {
     enumeratedEntryCount++;
@@ -812,6 +1108,7 @@ function visitDiagnostic(
       continue;
     }
     if (ownEntryCount === DIAGNOSTIC_DATA_MAX_ENTRIES) {
+      entriesOmitted = true;
       truncated = true;
       break;
     }
@@ -821,11 +1118,7 @@ function visitDiagnostic(
     const itemDescriptor = Object.getOwnPropertyDescriptor(source, rawKey);
     const commaBytes = entries.length > 0 ? 1 : 0;
     const entryOverhead = commaBytes + key.serializedBytes + 1;
-    const markerReserve = 1 + OBJECT_TRUNCATION_ENTRY_BYTES;
-    const childBudget = Math.max(
-      0,
-      maxBytes - bytes - entryOverhead - markerReserve,
-    );
+    const childBudget = Math.max(0, maxBytes - bytes - entryOverhead);
     const child =
       redactAllValues && rawKey !== "name"
         ? diagnosticString(REDACTED, childBudget)
@@ -843,12 +1136,14 @@ function visitDiagnostic(
                 classification.redactAllValues,
               );
     if (!child) continue;
-    if (child.value === undefined) {
+    if (child.value === undefined || child.truncationMarkerOmitted) {
+      entriesOmitted = true;
       truncated = true;
       break;
     }
     const increment = entryOverhead + child.serializedBytes;
-    if (bytes + increment + markerReserve > maxBytes) {
+    if (bytes + increment > maxBytes) {
+      entriesOmitted = true;
       truncated = true;
       break;
     }
@@ -858,11 +1153,17 @@ function visitDiagnostic(
     bytes += increment;
     truncated ||= key.truncated || child.truncated;
   }
-  if (truncated) {
-    bytes = appendObjectTruncationMarker(result, entries, bytes, maxBytes);
-  }
+  const marker = entriesOmitted
+    ? appendObjectTruncationMarker(result, entries, bytes, maxBytes)
+    : undefined;
+  if (marker) bytes = marker.bytes;
   seen.delete(value);
-  return { value: result, serializedBytes: bytes, truncated };
+  return {
+    value: result,
+    serializedBytes: bytes,
+    truncated,
+    truncationMarkerOmitted: marker ? !marker.markerAppended : undefined,
+  };
 }
 
 /** Redacts and structurally bounds data retained on public diagnostic errors. */
